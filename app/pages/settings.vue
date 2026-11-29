@@ -3,8 +3,8 @@ import { ArrowLeft, Sun, Moon, Check, Link, ExternalLink, Settings, Monitor, Com
 import type { UnwrapNestedRefs } from 'vue'
 import type { WorkspaceNavigation } from '~/composables/useWorkspaceNavigation'
 import type { AutoUpdateState, LocalFontData, McpSettings, ProxyTestResult, TranslationMode, TranslationProvider, TranslationProxyMode, TranslationSettings, TranslationSettingsUpdate } from '~/types/editor'
-import { appearanceStorageKey, cssFontFamily, defaultAccentColors, defaultAppearanceSettings, defaultBackgroundColors, defaultFontFamily, safeFontFamily } from '~/utils/appearance'
-import type { AppearanceSettings, AppearanceTextRegion, AppearanceTheme } from '~/utils/appearance'
+import { appearanceStorageKey, cssFontFamily, defaultAccentColors, defaultAppearanceSettings, defaultBackgroundColors, defaultFontFamily, safeFontFamily, validListTextLimit } from '~/utils/appearance'
+import type { AppearanceSettings, AppearanceTextRegion, AppearanceTheme, ListTextRegion } from '~/utils/appearance'
 import { compileTermExemptionRules, defaultTermExemptionRules } from '~/utils/termHighlights'
 import { stageLabels } from '~/utils/text'
 import packageInfo from '../../package.json'
@@ -15,6 +15,7 @@ const navigation = inject<WorkspaceNavigation>('workspace-navigation')!
 const theme = inject<Ref<string>>('workspace-theme')!
 const translationLayout = inject<Ref<'horizontal' | 'vertical'>>('workspace-translation-layout')!
 const appearance = inject<Ref<AppearanceSettings>>('workspace-appearance')!
+const listTextRegions = { source: '原文', translation: '译文' }
 const termRecognitionEnabled = inject<Ref<boolean>>('workspace-term-recognition')!
 const termExemptionRules = inject<Ref<string[]>>('workspace-term-exemption-rules')!
 const termExemptionPatterns = inject<Ref<RegExp[]>>('workspace-term-exemption-patterns')!
@@ -187,6 +188,16 @@ function setTranslationLayout(value: 'horizontal' | 'vertical') {
   translationLayout.value = value; appearanceError.value = ''
   try { localStorage.setItem('sckit-translation-layout', value) }
   catch { appearanceError.value = '布局已应用，但无法保存到本设备。' }
+}
+function setListTextLimit(region: ListTextRegion, event: Event) {
+  const input = event.target as HTMLInputElement
+  const value = input.valueAsNumber
+  if (!validListTextLimit(value)) {
+    input.value = String(appearance.value.listTextLimits[region])
+    return
+  }
+  appearance.value.listTextLimits[region] = value
+  saveAppearance()
 }
 function saveTermRecognitionSetting() {
   termRecognitionError.value = ''
@@ -611,6 +622,18 @@ onBeforeUnmount(() => {
         <div class="settings-card-heading"><Sun :size="20" /><h2 id="appearance-title">工作台外观</h2></div>
         <fieldset class="appearance-setting-group"><legend>主题</legend><div class="theme-choices" role="radiogroup" aria-label="工作台主题" @keydown="themeKeydown"><button class="theme-choice" :class="{ selected: theme === 'light' }" role="radio" :aria-checked="theme === 'light'" :tabindex="theme === 'light' ? 0 : -1" @click="setTheme('light')"><Sun :size="17" /><span>浅色</span><Check v-if="theme === 'light'" :size="14" /></button><button class="theme-choice" :class="{ selected: theme === 'dark' }" role="radio" :aria-checked="theme === 'dark'" :tabindex="theme === 'dark' ? 0 : -1" @click="setTheme('dark')"><Moon :size="17" /><span>深色</span><Check v-if="theme === 'dark'" :size="14" /></button></div></fieldset>
         <fieldset class="appearance-setting-group"><legend>中间栏原文和译文</legend><div class="layout-choices" role="radiogroup" aria-label="中间栏原文和译文排列方式" @keydown="layoutKeydown"><button class="layout-choice" :class="{ selected: translationLayout === 'horizontal' }" role="radio" :aria-checked="translationLayout === 'horizontal'" :tabindex="translationLayout === 'horizontal' ? 0 : -1" @click="setTranslationLayout('horizontal')"><span>左右排列</span><Check v-if="translationLayout === 'horizontal'" :size="14" /></button><button class="layout-choice" :class="{ selected: translationLayout === 'vertical' }" role="radio" :aria-checked="translationLayout === 'vertical'" :tabindex="translationLayout === 'vertical' ? 0 : -1" @click="setTranslationLayout('vertical')"><span>上下排列</span><Check v-if="translationLayout === 'vertical'" :size="14" /></button></div></fieldset>
+      </section>
+      <section class="settings-card" aria-labelledby="list-text-display-title">
+        <div class="settings-card-heading"><Settings :size="20" /><h2 id="list-text-display-title">字符串列表显示长度</h2></div>
+        <p id="list-text-limit-hint">超过上限的文字用省略号显示。输入 0 显示全文。</p>
+        <div class="list-text-limits">
+          <label v-for="(label, region) in listTextRegions" :key="region">
+            <span>{{ label }}字符上限</span>
+            <input class="form-input" type="number" min="0" step="1" inputmode="numeric"
+              :value="appearance.listTextLimits[region]" aria-describedby="list-text-limit-hint"
+              @change="setListTextLimit(region, $event)" @keydown.enter.prevent="setListTextLimit(region, $event)" />
+          </label>
+        </div>
       </section>
       <section class="settings-card" aria-labelledby="appearance-colors-title">
         <div class="settings-card-heading"><Sun :size="20" /><h2 id="appearance-colors-title">颜色</h2></div>

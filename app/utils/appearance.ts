@@ -1,5 +1,6 @@
 export type AppearanceTextRegion = 'ui' | 'listSource' | 'listTranslation' | 'editorSource' | 'editorTranslation'
 export type AppearanceTheme = 'light' | 'dark'
+export type ListTextRegion = 'source' | 'translation'
 
 export interface TypographyPreference {
   fontFamily: string
@@ -10,6 +11,7 @@ export interface AppearanceSettings {
   accentColors: Record<AppearanceTheme, string | null>
   backgroundColors: Record<AppearanceTheme, string | null>
   typography: Record<AppearanceTextRegion, TypographyPreference>
+  listTextLimits: Record<ListTextRegion, number>
 }
 
 export const appearanceStorageKey = 'sckit-appearance'
@@ -22,6 +24,7 @@ export function defaultAppearanceSettings(): AppearanceSettings {
   return {
     accentColors: { light: null, dark: null },
     backgroundColors: { light: null, dark: null },
+    listTextLimits: { source: 0, translation: 0 },
     typography: {
       ui: { fontFamily: defaultFontFamily, fontSize: 13 },
       listSource: { fontFamily: '', fontSize: null },
@@ -30,6 +33,10 @@ export function defaultAppearanceSettings(): AppearanceSettings {
       editorTranslation: { fontFamily: '', fontSize: null },
     },
   }
+}
+
+export function validListTextLimit(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
 }
 
 export function safeFontFamily(value: unknown, fallback = ''): string {
@@ -213,6 +220,10 @@ export function parseAppearanceSettings(raw: string | null): AppearanceSettings 
           }
         : { light: legacyBackground, dark: legacyBackground },
       typography,
+      listTextLimits: {
+        source: validListTextLimit(saved.listTextLimits?.source) ? saved.listTextLimits.source : 0,
+        translation: validListTextLimit(saved.listTextLimits?.translation) ? saved.listTextLimits.translation : 0,
+      },
     }
   } catch {
     return defaults
