@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ArrowLeft, ArrowRight, ChevronDown, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Copy, Undo2, Search, Filter, Check, CheckCheck, Circle, TriangleAlert, Settings2, Keyboard, BarChart3, BookOpen, ExternalLink, RefreshCw, Download, X, Minus, Square, Link, MoreHorizontal, TextCursorInput, WrapText, Cloud, Monitor, FolderOpen, Files, Languages } from 'lucide-vue-next'
+import { ArrowLeft, ArrowRight, ChevronDown, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Copy, Undo2, Search, Filter, Check, CheckCheck, Circle, TriangleAlert, Settings2, Keyboard, BarChart3, BookOpen, ExternalLink, RefreshCw, Download, X, Minus, Square, Link, MoreHorizontal, TextCursorInput, WrapText, Cloud, Monitor, FolderOpen, Files, Languages, FoldVertical, UnfoldVertical } from 'lucide-vue-next'
 import { stageLabels, displayDate, tokens } from '~/utils/text'
 import type { UnwrapNestedRefs } from 'vue'
 import type { LocalUnresolvedTerm, StringItem, StringPage, Term, TranslationSettings } from '~/types/editor'
@@ -9,6 +9,7 @@ import { searchHighlightParts } from '~/utils/searchHighlight'
 import { highlightTranslatedTerms, replaceSourceTerms, termTranslationAlternatives } from '~/utils/termHighlights'
 import { mergeLocalUnresolvedTerms, readLocalUnresolvedTerms } from '~/utils/localUnresolvedTerms'
 import type { QualityLocation } from '~/utils/quality'
+import { resolveQualityLocation } from '~/utils/qualityPresentation'
 import { MAX_PREFILL_CONCURRENCY, normalizePrefillConcurrency, PrefillSaveQueue, runConcurrentPrefill } from '~/utils/batchPrefill'
 import StringFilterDialog from './StringFilterDialog.vue'
 const props = defineProps<{ editor: UnwrapNestedRefs<ReturnType<typeof useEditor>> }>()
@@ -40,6 +41,7 @@ watch([() => e.project.id, () => e.selected?.id], () => {
 }, { immediate: true })
 const termRecognitionEnabled = inject<Ref<boolean>>('workspace-term-recognition')!
 const termExemptionPatterns = inject<Ref<RegExp[]>>('workspace-term-exemption-patterns')!
+watchEffect(() => { e.qualityTermExemptionPatterns = termExemptionPatterns.value })
 const translationLayout = inject<Ref<'horizontal' | 'vertical'>>('workspace-translation-layout')!
 const communityUnresolvedTerms = useState<LocalUnresolvedTerm[]>('sckit-community-unresolved-terms', () => [])
 watch(() => e.project.id, projectId => { communityUnresolvedTerms.value = readLocalUnresolvedTerms(projectId) }, { immediate: true })
@@ -74,6 +76,35 @@ function submitSelectedMode() {
 }
 function submitDisputedMode(next: boolean) { return e.save(next, 2, clearAfterSaveNext.value) }
 const translationInput = ref<HTMLTextAreaElement>(), workspace = ref<HTMLElement>(), editorPanel = ref<HTMLElement>(), sourceContent = ref<HTMLElement>(), stringList = ref<HTMLElement>()
+const textPanes = reactive({
+  source: { label: '原文', expanded: true, height: 160 },
+  translation: { label: '译文', expanded: true, height: 160 },
+})
+function setPaneHeight(pane: keyof typeof textPanes, height: number) {
+  textPanes[pane].height = height
+  textPanes[pane].expanded = false
+}
+async function expandPane(pane: keyof typeof textPanes) {
+  if (textPanes[pane].expanded) return
+  textPanes[pane].expanded = true
+  await nextTick()
+  const content = pane === 'source' ? sourceContent.value : translationInput.value
+  if (!content) return
+  content.scrollTop = 0
+  if (pane === 'translation') {
+    fitTranslation()
+    syncTranslationHighlightScroll()
+  }
+  editorPanel.value?.querySelector(pane === 'source' ? '.source-heading' : '.toolbelt')?.scrollIntoView({ block: 'nearest' })
+}
+function paneModeAction(pane: keyof typeof textPanes) {
+  const { expanded, label } = textPanes[pane]
+  return expanded ? `将${label}栏切换为内部滚动` : `展开${label}栏`
+}
+function togglePaneMode(pane: keyof typeof textPanes) {
+  if (textPanes[pane].expanded) textPanes[pane].expanded = false
+  else void expandPane(pane)
+}
 const dictionarySelection = useState('cambridge-selected-word', () => '')
 watch(() => [e.project.id, e.selected?.id], () => { dictionarySelection.value = '' })
 type TermTranslationOption = { translation: string; terms: string[] }
@@ -581,7 +612,9 @@ function syncDictionarySelection() {
 async function locateQuality(location: QualityLocation) {
   if (e.locked || e.listBusy || e.initializing || e.reloadBusy) return
   const selectedId = e.selected?.id, content = translationText.value
-  if (content.slice(location.start, location.end) !== location.text) return
+  const resolved = resolveQualityLocation(location, content)
+  if (!resolved) return
+  location = resolved
   await nextTick()
   const field = translationInput.value
   if (!field || field.disabled || e.selected?.id !== selectedId || field.value !== content) return
@@ -593,12 +626,17 @@ async function locateQuality(location: QualityLocation) {
   const mirror = document.createElement('div'), marker = document.createElement('span'), style = getComputedStyle(field)
   mirror.style.cssText = 'position:fixed;top:0;left:0;visibility:hidden;pointer-events:none;white-space:pre-wrap;overflow-wrap:break-word;'
   for (const property of ['font-family', 'font-size', 'font-weight', 'font-style', 'line-height', 'letter-spacing', 'word-spacing', 'tab-size', 'text-indent', 'padding', 'box-sizing', 'border-width', 'border-style', 'word-break', 'direction']) mirror.style.setProperty(property, style.getPropertyValue(property))
-  mirror.style.width = `${field.getBoundingClientRect().width}px`
+  mirror.style.width = `${field.clientWidth}px`
   marker.textContent = content.slice(location.start, location.end)
   mirror.append(document.createTextNode(content.slice(0, location.start)), marker, document.createTextNode(content.slice(location.end)))
   document.body.append(mirror)
   try {
-    const top = field.getBoundingClientRect().top + marker.getBoundingClientRect().top - mirror.getBoundingClientRect().top
+    const offset = marker.getBoundingClientRect().top - mirror.getBoundingClientRect().top
+    if (!textPanes.translation.expanded) {
+      field.scrollTop = offset - field.clientHeight / 3
+      syncTranslationHighlightScroll()
+    }
+    const top = field.getBoundingClientRect().top + offset - field.scrollTop
     scroller.scrollTop += top - scroller.getBoundingClientRect().top - scroller.clientHeight / 3
   } finally { mirror.remove() }
 }
@@ -663,19 +701,27 @@ function filterEditorCopy(event: ClipboardEvent) {
   event.clipboardData.setData('text/plain', clipboardText)
 }
 function fitTranslation() {
-  if (!active || CSS.supports('field-sizing', 'content')) return
+  if (!active || !textPanes.translation.expanded || CSS.supports('field-sizing', 'content')) return
   const field = translationInput.value
   if (!field) return
   const restoreScroll = captureTranslationScroll(field)
-  field.style.height = '160px'
-  field.style.height = `${Math.max(160, field.scrollHeight)}px`
+  field.style.setProperty('--translation-fit-height', '160px')
+  field.style.setProperty('--translation-fit-height', `${Math.max(160, field.scrollHeight)}px`)
   restoreScroll()
 }
 let fitFrame = 0
 function scheduleFit() { cancelAnimationFrame(fitFrame); fitFrame = requestAnimationFrame(fitTranslation) }
-watch(() => [e.text, e.selected?.id], () => nextTick(scheduleFit))
+watch([translationText, () => e.selected?.id, () => textPanes.translation.expanded], () => nextTick(scheduleFit))
 watch(() => [e.text, e.selected?.id], () => nextTick(syncTranslationHighlightScroll))
-watch(() => e.selected?.id, () => { savedScroll.clear(); nextTick(() => { if (narrow.value) editingContent.value?.scrollTo({ top: 0 }); else editorPanel.value?.querySelector('.editor-scroll')?.scrollTo({ top: 0 }) }) })
+watch(() => e.selected?.id, () => {
+  savedScroll.clear()
+  nextTick(() => {
+    sourceContent.value?.scrollTo({ top: 0 })
+    translationInput.value?.scrollTo({ top: 0 })
+    const scroller = narrow.value ? editingContent.value : editorPanel.value?.querySelector('.editor-scroll')
+    scroller?.scrollTo({ top: 0 })
+  })
+})
 watch(() => e.visibleItems.map(item => item.id), (ids, previousIds) => {
   const list = stringList.value, selectedId = e.selected?.id
   if (!list || e.listBusy || e.stageFilter === null || selectedId === undefined) return
@@ -816,9 +862,22 @@ onBeforeUnmount(() => { if (batchPrefillBusy.value) stopBatchPrefill(); stopResi
       <div class="editing-columns">
       <div ref="editingContent" class="editing-content">
       <section ref="editorPanel" class="editor-panel" aria-label="译文编辑器" :aria-busy="e.reloadBusy">
-        <template v-if="e.selected"><div class="editor-scroll"><div class="source-area"><div class="source-heading"><div class="source-heading-title"><span>待翻译的字符串</span><span class="current-occupancy" :title="e.presence.occupied ? '其他用户正在编辑此词条，你仍可编辑和提交。' : undefined"><OccupancyBadge :users="e.presence.current" :user-id="e.presence.state.userId" /></span></div><span class="source-metadata"><span v-if="e.termsBusy" class="source-term-status"><LoadingIndicator :size="12" label="正在获取术语" />正在获取术语…</span><button v-else-if="e.termsError" class="source-term-status term-error" :title="e.termsError" @click="e.loadTerms(true)">术语获取失败 · 重试</button><button v-else-if="e.terms.length" class="source-term-status" @click="e.panel = 'terms'">{{ e.terms.length }} 条术语</button><span class="stage-badge" :class="`stage-${e.selected.stage}`">{{ stageLabels[e.selected.stage] }}</span></span></div><div ref="sourceContent" class="source-content" @contextmenu="openSelectedTextMenu"><ProtectedText :text="e.selected.original" :breaks="showBreaks" :terms="e.terms" :unresolved-terms="communityUnresolvedTerms" :search-query="originalSearchQuery" interactive :disabled="e.locked || e.listBusy || e.initializing || e.reloadBusy" @insert="insert" @term="insertTerm" /></div></div>
-          <div class="toolbelt"><button class="icon-button" title="复制原文到译文框" aria-label="复制原文到译文框" :disabled="e.locked || e.listBusy || e.initializing || e.reloadBusy" @click="replace(e.selected.original)"><Copy :size="16" /></button><button class="icon-button" :title="auxiliaryPanel?.translationBusy ? '正在翻译…' : '翻译原文并填入译文框'" aria-label="翻译原文并填入译文框" :disabled="!e.selected.original.trim() || e.listBusy || e.initializing || e.reloadBusy || auxiliaryPanel?.translationBusy" @mousedown.prevent @click="translateCurrentSource"><Languages :size="16" /></button><button class="icon-button" title="恢复当前远端译文" aria-label="恢复当前远端译文" :disabled="!e.dirty && !e.translationDisplayCleared" @click="e.discardDraft()"><Undo2 :size="16" /></button><button class="icon-button" :class="{ pressed: showBreaks }" title="显示原文和译文的转义换行；开启时，发送给 API/AI 前会将 \n 转成真实换行" aria-label="切换原文、译文换行显示与 API/AI 换行替换" @click="showBreaks = !showBreaks"><WrapText :size="17" /></button><button class="icon-button" title="打开术语" aria-label="打开术语面板" @click="e.panel = 'terms'"><BookOpen :size="16" /></button><span class="toolbelt-spacer"></span><span class="character-count">{{ translationText.length }} 字符</span></div>
-          <div class="translation-area"><div class="translation-editor"><div class="translation-highlights" aria-hidden="true"><div :style="{ transform: `translate(${-translationHighlightOffset.left}px, ${-translationHighlightOffset.top}px)` }"><template v-for="(piece, index) in translationHighlights" :key="index"><template v-for="(part, partIndex) in piece.searchParts" :key="partIndex"><mark v-if="piece.terms?.length" class="translated-term-highlight" :class="{ 'search-match': part.hit }">{{ part.text }}</mark><mark v-else-if="part.hit" class="search-match">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template></template></div></div><textarea ref="translationInput" :value="translationText" aria-label="译文" @select="syncDictionarySelection" @keyup="syncDictionarySelection" @mouseup="syncDictionarySelection" @contextmenu="openSelectedTextMenu" placeholder="在此输入翻译" spellcheck="false" :disabled="e.locked || e.listBusy || e.initializing || e.reloadBusy" @beforeinput="beforeTranslationInput" @input="translationChanged" @compositionstart="beginTranslationComposition" @compositionend="endTranslationComposition" @pointerdown="typingGroupOpen = false" @blur="typingGroupOpen = false" @scroll="syncTranslationHighlightScroll" @keydown="editorKeydown"></textarea></div><div v-if="e.locked" class="locked-notice">此词条{{ stageLabels[e.selected.stage] }}，编辑已禁用。</div><div v-if="availableTokens.length" class="token-tray"><span>标记</span><button v-for="token in availableTokens" :key="token" :title="`插入 ${token}`" :disabled="e.locked || e.listBusy || e.initializing || e.reloadBusy" @click="insert(token)">{{ token }}</button></div><div class="save-row"><div class="save-controls"><AppSelect :model-value="e.editStage" :options="saveStageOptions" label="保存为词条状态" :disabled="e.locked || e.listBusy || e.initializing || e.reloadBusy" @update:model-value="changeSaveStage" /><SaveButton v-model:mode="saveMode" :editor="e" @save="submitSelectedMode" @save-disputed="submitDisputedMode" /></div></div></div>
+        <template v-if="e.selected"><div class="editor-scroll"><div class="source-area"><div class="source-heading"><div class="source-heading-title"><span>待翻译的字符串</span><span class="current-occupancy" :title="e.presence.occupied ? '其他用户正在编辑此词条，你仍可编辑和提交。' : undefined"><OccupancyBadge :users="e.presence.current" :user-id="e.presence.state.userId" /></span></div>
+            <span class="source-metadata"><span v-if="e.termsBusy" class="source-term-status"><LoadingIndicator :size="12" label="正在获取术语" />正在获取术语…</span><button v-else-if="e.termsError" class="source-term-status term-error" :title="e.termsError" @click="e.loadTerms(true)">术语获取失败 · 重试</button><button v-else-if="e.terms.length" class="source-term-status" @click="e.panel = 'terms'">{{ e.terms.length }} 条术语</button><span class="stage-badge" :class="`stage-${e.selected.stage}`">{{ stageLabels[e.selected.stage] }}</span></span></div><div id="workspace-source" ref="sourceContent" class="source-content" :class="{ 'internal-scroll': !textPanes.source.expanded }" :style="{ height: textPanes.source.expanded ? undefined : `${textPanes.source.height}px` }" @contextmenu="openSelectedTextMenu"><ProtectedText :text="e.selected.original" :breaks="showBreaks" :terms="e.terms" :unresolved-terms="communityUnresolvedTerms" :search-query="originalSearchQuery" interactive :disabled="e.locked || e.listBusy || e.initializing || e.reloadBusy" @insert="insert" @term="insertTerm" /></div>
+          </div>
+          <EditorHeightHandle :target="sourceContent" label="原文" :height="textPanes.source.expanded ? null : textPanes.source.height" @resize="setPaneHeight('source', $event)" @expand="expandPane('source')" />
+          <div class="toolbelt"><button class="icon-button" title="复制原文到译文框" aria-label="复制原文到译文框" :disabled="e.locked || e.listBusy || e.initializing || e.reloadBusy" @click="replace(e.selected.original)"><Copy :size="16" /></button><button class="icon-button" :title="auxiliaryPanel?.translationBusy ? '正在翻译…' : '翻译原文并填入译文框'" aria-label="翻译原文并填入译文框" :disabled="!e.selected.original.trim() || e.listBusy || e.initializing || e.reloadBusy || auxiliaryPanel?.translationBusy" @mousedown.prevent @click="translateCurrentSource"><Languages :size="16" /></button><button class="icon-button" title="恢复当前远端译文" aria-label="恢复当前远端译文" :disabled="!e.dirty && !e.translationDisplayCleared" @click="e.discardDraft()"><Undo2 :size="16" /></button><button class="icon-button" :class="{ pressed: showBreaks }" title="显示原文和译文的转义换行；开启时，发送给 API/AI 前会将 \n 转成真实换行" aria-label="切换原文、译文换行显示与 API/AI 换行替换" @click="showBreaks = !showBreaks"><WrapText :size="17" /></button><button class="icon-button" title="打开术语" aria-label="打开术语面板" @click="e.panel = 'terms'"><BookOpen :size="16" /></button>
+            <button v-for="(state, pane) in textPanes" :key="pane" type="button" class="icon-button small pane-mode-button"
+              :class="{ pressed: !state.expanded }" :aria-expanded="state.expanded" :aria-controls="`workspace-${pane}`"
+              :title="paneModeAction(pane)" :aria-label="paneModeAction(pane)" @click="togglePaneMode(pane)">
+              <FoldVertical v-if="state.expanded" :size="15" /><UnfoldVertical v-else :size="15" />
+              <span>{{ state.expanded ? '' : '展开' }}{{ state.label }}</span>
+            </button>
+            <span class="toolbelt-spacer"></span>
+            <span class="character-count">{{ translationText.length }} 字符</span></div>
+          <div class="translation-area"><div class="translation-editor" :class="{ 'internal-scroll': !textPanes.translation.expanded }" :style="{ '--translation-pane-height': `${textPanes.translation.height}px` }"><div class="translation-highlights" aria-hidden="true"><div :style="{ transform: `translate(${-translationHighlightOffset.left}px, ${-translationHighlightOffset.top}px)` }"><template v-for="(piece, index) in translationHighlights" :key="index"><template v-for="(part, partIndex) in piece.searchParts" :key="partIndex"><mark v-if="piece.terms?.length" class="translated-term-highlight" :class="{ 'search-match': part.hit }">{{ part.text }}</mark><mark v-else-if="part.hit" class="search-match">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template></template></div></div><textarea id="workspace-translation" ref="translationInput" :value="translationText" aria-label="译文" @select="syncDictionarySelection" @keyup="syncDictionarySelection" @mouseup="syncDictionarySelection" @contextmenu="openSelectedTextMenu" placeholder="在此输入翻译" spellcheck="false" :disabled="e.locked || e.listBusy || e.initializing || e.reloadBusy" @beforeinput="beforeTranslationInput" @input="translationChanged" @compositionstart="beginTranslationComposition" @compositionend="endTranslationComposition" @pointerdown="typingGroupOpen = false" @blur="typingGroupOpen = false" @scroll="syncTranslationHighlightScroll" @keydown="editorKeydown"></textarea></div>
+            <EditorHeightHandle :target="translationInput" label="译文" :height="textPanes.translation.expanded ? null : textPanes.translation.height" @resize="setPaneHeight('translation', $event)" @expand="expandPane('translation')" />
+            <div v-if="e.locked" class="locked-notice">此词条{{ stageLabels[e.selected.stage] }}，编辑已禁用。</div><div v-if="availableTokens.length" class="token-tray"><span>标记</span><button v-for="token in availableTokens" :key="token" :title="`插入 ${token}`" :disabled="e.locked || e.listBusy || e.initializing || e.reloadBusy" @click="insert(token)">{{ token }}</button></div><div class="save-row"><div class="save-controls"><AppSelect :model-value="e.editStage" :options="saveStageOptions" label="保存为词条状态" :disabled="e.locked || e.listBusy || e.initializing || e.reloadBusy" @update:model-value="changeSaveStage" /><SaveButton v-model:mode="saveMode" :editor="e" @save="submitSelectedMode" @save-disputed="submitDisputedMode" /></div></div></div>
           <div class="editor-hint"><span class="draft-status"><LoadingIndicator v-if="e.draftStatus.startsWith('正在')" :size="12" label="正在保存草稿" /><span v-else-if="e.dirty" class="draft-dot"></span>{{ e.draftStatus || (e.notice ? e.notice : 'Tab 提交并下一条') }}</span></div>
           <StringDetails :editor="e" class="desktop-details" />
         </div>

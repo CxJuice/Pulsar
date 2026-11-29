@@ -2,6 +2,7 @@
 import { Check, ChevronDown, Cloud, TriangleAlert } from 'lucide-vue-next'
 import type { UnwrapNestedRefs } from 'vue'
 import { saveModes, type SaveMode } from '~/utils/saveModes'
+import { qualityStatus } from '~/utils/qualityPresentation'
 
 type ModeMenu = 'save' | 'disputed'
 const props = defineProps<{ editor: UnwrapNestedRefs<ReturnType<typeof useEditor>>; mode: SaveMode }>()
@@ -13,8 +14,9 @@ const open = ref<ModeMenu | null>(null), disputedMode = ref<SaveMode>('next')
 const blocked = computed(() => props.editor.listBusy || props.editor.initializing || props.editor.reloadBusy || props.editor.locked)
 const selectedMode = computed(() => saveModes.find(mode => mode.id === props.mode) || saveModes[0]!)
 const selectedDisputedMode = computed(() => saveModes.find(mode => mode.id === disputedMode.value) || saveModes[0]!)
-const hasQualityIssues = computed(() => props.editor.issues.length > 0)
-const saveButtonTitle = computed(() => hasQualityIssues.value ? `${selectedMode.value.description}；${props.editor.issues.length} 项 QA 问题尚未解决` : selectedMode.value.description)
+const qaStatus = computed(() => qualityStatus(props.editor.issues, props.editor))
+const hasQualityIssues = computed(() => qaStatus.value.attention)
+const saveButtonTitle = computed(() => `${selectedMode.value.description}；QA：${qaStatus.value.label}`)
 const disputedButtonTitle = computed(() => actionDescription(disputedMode.value, true))
 const canSave = computed(() => props.editor.connected && props.editor.sessionInfo.authenticated && !!props.editor.selected && !props.editor.submissionQueued(selectedMode.value.stage ?? props.editor.editStage) && (props.editor.dirty || (selectedMode.value.stage !== undefined && selectedMode.value.stage !== props.editor.selected.stage)))
 const canSaveDisputed = computed(() => props.editor.connected && props.editor.sessionInfo.authenticated && !!props.editor.selected && !props.editor.submissionQueued(2) && (props.editor.dirty || props.editor.selected.stage !== 2))
@@ -73,6 +75,7 @@ onBeforeUnmount(() => document.removeEventListener('pointerdown', outside))
 </script>
 <template>
   <div ref="root" class="save-button-control">
+    <button v-if="qaStatus.attention" type="button" class="qa-submit-status" :class="`qa-state-${qaStatus.state}`" :disabled="!editor.selected" :aria-label="`查看 QA：${qaStatus.label}`" @click="editor.panel = 'quality'">QA {{ qaStatus.label }}</button>
     <div class="save-mode-anchor">
       <div class="split-save disputed-split">
         <button class="button disputed-submit" :title="disputedButtonTitle" :disabled="!canSaveDisputed || blocked" @click="emit('save-disputed', selectedDisputedMode.next)"><TriangleAlert :size="14" />{{ actionLabel(disputedMode, true) }}</button>
@@ -94,7 +97,7 @@ onBeforeUnmount(() => document.removeEventListener('pointerdown', outside))
   </div>
 </template>
 <style scoped>
-.save-button-control { display:flex;align-items:center;gap:8px; }
+.save-button-control { display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:8px; }
 .save-mode-anchor { position:relative;display:flex; }
 .disputed-split > .disputed-submit { color:var(--warning);border-color:color-mix(in srgb,var(--warning) 45%,var(--border));white-space:nowrap; }
 .disputed-split > .disputed-submit:hover:not(:disabled) { color:var(--warning);border-color:var(--warning);background:color-mix(in srgb,var(--warning) 10%,var(--bg)); }

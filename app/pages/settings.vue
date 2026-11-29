@@ -116,9 +116,10 @@ const DEFAULT_MCP_PROMPT = [
   '用户明确要求修改已有译文并写回 ParaTranz 时，使用 edit_translation；它只接受当前账号项目中已有译文且未锁定或隐藏的词条，始终保留原状态。若原状态未获准直存，应提示用户启用该状态，不得改成其他状态。新增译文使用 save_translation_to_paratranz。只有用户明确要求写回时才调用这两个工具；传入最新 get_string 返回的 snapshotToken。遇到真实版本冲突时重新读取，不要强行覆盖。',
   '调用直存工具前，先用 get_workspace 检查 effectivePermissions.saveToParaTranz 为 true，且 effectivePermissions.saveStages 包含目标状态。用户刚开启权限时，等待 Pulsar 显示“权限已自动应用”后再调用；tools/list 仅显示稳定工具清单，不代表当前权限。',
 ].join('\n')
-const mcpConfig = reactive<McpSettings>({ enabled: false, port: 47381, token: '', defaultPrompt: DEFAULT_MCP_PROMPT, textCountMode: 'automatic', textCount: 25, permissions: { readWorkspace: true, queryTranslationContext: true, allowBackgroundAccess: true, syncWithFrontend: true, prefillDrafts: true, overwriteExistingTranslations: false, saveToParaTranz: false, saveStages: [1] }, running: false, url: 'http://127.0.0.1:47381/mcp', error: '', activeRequests: 0, lastRequestAt: null })
+const mcpConfig = reactive<McpSettings>({ enabled: false, port: 47381, token: '', defaultPrompt: DEFAULT_MCP_PROMPT, textCountMode: 'manual', textCount: 1, permissions: { readWorkspace: true, queryTranslationContext: true, allowBackgroundAccess: true, syncWithFrontend: true, prefillDrafts: true, overwriteExistingTranslations: false, saveToParaTranz: false, saveStages: [1] }, running: false, url: 'http://127.0.0.1:47381/mcp', error: '', activeRequests: 0, lastRequestAt: null })
 const mcpBusy = ref(false), mcpError = ref(''), mcpNotice = ref(''), loadedMcpConfig = ref('')
 const mcpConnectionConfig = computed(() => JSON.stringify({ url: mcpConfig.url, headers: { Authorization: `Bearer ${mcpConfig.token}` } }, null, 2))
+const mcpCodexConfig = computed(() => `[mcp_servers.pulsar]\nurl = "${mcpConfig.url}"\nhttp_headers = { Authorization = "Bearer ${mcpConfig.token}" }`)
 const mcpConfigSnapshot = () => JSON.stringify([mcpConfig.enabled, mcpConfig.port, mcpConfig.token, mcpConfig.defaultPrompt, mcpConfig.permissions, mcpConfig.textCountMode, mcpConfig.textCount])
 let mcpPermissionRefreshTimer: ReturnType<typeof setTimeout> | undefined
 const mcpTools = computed(() => [
@@ -453,6 +454,7 @@ function stopMcpStatusRefresh() {
 }
 async function saveMcpSettings(rotateToken = false) {
   if (!window.scKit) { mcpError.value = 'MCP 服务设置仅在桌面应用中可用。'; return }
+  const recoveringUnreadableSettings = !mcpConfig.token && mcpConfig.error.includes('MCP 设置文件')
   if (mcpPermissionRefreshTimer) clearTimeout(mcpPermissionRefreshTimer)
   mcpPermissionRefreshTimer = undefined
   mcpBusy.value = true
@@ -464,7 +466,11 @@ async function saveMcpSettings(rotateToken = false) {
     Object.assign(mcpConfig, result.data)
     loadedMcpConfig.value = mcpConfigSnapshot()
     if (result.data.enabled && !result.data.running) throw new Error(result.data.error || 'MCP 服务未能启动')
-    mcpNotice.value = result.data.enabled ? 'MCP 服务已应用。' : 'MCP 服务已关闭。'
+    mcpNotice.value = recoveringUnreadableSettings
+      ? 'MCP 设置已重置并生成新令牌；请检查配置后重新启用服务。'
+      : rotateToken
+        ? 'MCP 服务已应用并更换令牌；请更新 Codex 配置后重新连接。'
+        : result.data.enabled ? 'MCP 服务已应用。' : 'MCP 服务已关闭。'
   } catch (reason) { mcpError.value = (reason as Error).message || '保存 MCP 设置失败' }
   finally { mcpBusy.value = false }
 }
@@ -548,6 +554,16 @@ async function copyMcpConnection() {
     mcpError.value = ''
   } catch { mcpError.value = '无法复制到剪贴板，请手动复制连接信息。' }
 }
+async function copyMcpCodexConfig() {
+  if (!mcpConfig.token) return
+  try {
+    const bridge = window.scKit
+    if (!bridge) throw new Error('桌面剪贴板不可用')
+    await bridge.copyText(mcpCodexConfig.value)
+    mcpNotice.value = 'Codex 配置已复制；粘贴到 Codex config.toml 后重新加载 MCP。'
+    mcpError.value = ''
+  } catch { mcpError.value = '无法复制到剪贴板，请手动复制 Codex 配置。' }
+}
 onMounted(() => {
   void window.scKit?.getBuildInfo?.().then(info => { buildInfo.value = info })
   removeAutoUpdateListener = window.scKit?.onAutoUpdateStatus(state => { autoUpdate.value = state })
@@ -616,7 +632,7 @@ onBeforeUnmount(() => {
         <div class="settings-tab-grid settings-tab-grid--connection">
           <section class="settings-card" aria-labelledby="connection-settings-title">
             <div class="settings-card-heading"><Link :size="20" /><h2 id="connection-settings-title">ParaTranz 连接</h2></div>
-            <div class="settings-row connection-primary-row"><div><h3 class="settings-connection-status"><span class="online-dot" :class="{ offline: !editor.connected || !editor.sessionInfo.authenticated }"></span><LoadingIndicator v-if="editor.initializing || navigation.busy" :size="14" label="正在更新连接" />{{ connectionStatus }}</h3><p v-if="editor.connected">{{ accountName ? accountName + ' · ' : '' }}{{ editor.sessionInfo.mode === 'token' ? 'API Token（备选）' : '网页登录' }}</p></div><div class="settings-actions"><button class="button" :class="{ primary: !editor.connected || !editor.sessionInfo.authenticated }" :disabled="navigation.blocked" @click="navigation.showConnection = true">{{ editor.connected && editor.sessionInfo.authenticated ? '更换连接' : editor.connected ? '重新登录' : '连接 ParaTranz' }}</button><button v-if="editor.connected" class="button" :disabled="navigation.blocked" @click="navigation.disconnect">断开连接</button></div></div>
+            <div class="settings-row connection-primary-row"><div><h3 class="settings-connection-status"><span class="online-dot" :class="{ offline: !editor.connected || !editor.sessionInfo.authenticated }"></span><LoadingIndicator v-if="editor.initializing || navigation.busy" :size="14" label="正在更新连接" />{{ connectionStatus }}</h3><p v-if="editor.connected">{{ accountName ? accountName + ' · ' : '' }}{{ editor.sessionInfo.mode === 'token' ? 'API Token（主要登录方式）' : '网页登录（备选）' }}</p></div><div class="settings-actions"><button class="button" :class="{ primary: !editor.connected || !editor.sessionInfo.authenticated }" :disabled="navigation.blocked" @click="navigation.showConnection = true">{{ editor.connected && editor.sessionInfo.authenticated ? '更换连接' : editor.connected ? '重新登录' : '连接 ParaTranz' }}</button><button v-if="editor.connected" class="button" :disabled="navigation.blocked" @click="navigation.disconnect">断开连接</button></div></div>
           </section>
           <section class="settings-card" aria-labelledby="connection-account-title">
             <div class="settings-card-heading"><Settings :size="20" /><h2 id="connection-account-title">账户与协作</h2></div>
@@ -663,10 +679,13 @@ onBeforeUnmount(() => {
             <div class="settings-card-heading"><Languages :size="20" /><h2 id="mcp-prompt-title">默认翻译提示词</h2></div>
             <div class="mcp-prompt-editor"><label for="mcp-default-prompt">MCP 默认翻译提示词</label><textarea id="mcp-default-prompt" v-model="mcpConfig.defaultPrompt" maxlength="16000" rows="9" :disabled="mcpBusy || !editor.desktop" spellcheck="false"></textarea><div class="mcp-prompt-footer"><span>{{ mcpConfig.defaultPrompt.length.toLocaleString() }} / 16,000</span><button class="button" type="button" :disabled="mcpBusy || !editor.desktop" @click="resetMcpPrompt">恢复默认提示词</button></div></div>
           </section>
-          <section v-if="mcpConfig.token" class="settings-card settings-card--wide" aria-labelledby="mcp-client-title">
-            <div class="settings-card-heading"><Link :size="20" /><h2 id="mcp-client-title">客户端连接</h2></div>
-            <div class="mcp-connection-details"><label>MCP 地址<input :value="mcpConfig.url" readonly spellcheck="false" /></label><label>Bearer 令牌<input :value="mcpConfig.token" readonly spellcheck="false" /></label><label>通用连接信息<textarea :value="mcpConnectionConfig" readonly rows="5" spellcheck="false" /></label></div>
-            <div class="settings-actions mcp-settings-actions"><button class="button" :disabled="mcpBusy || !editor.desktop" @click="copyMcpConnection"><Copy :size="14" />复制连接信息</button><button class="button" :disabled="mcpBusy || !editor.desktop" @click="saveMcpSettings(true)"><RefreshCw :size="14" />重新生成令牌</button></div>
+          <section v-if="mcpConfig.token || mcpConfig.error.includes('MCP 设置文件')" class="settings-card settings-card--wide" aria-labelledby="mcp-client-title">
+            <div class="settings-card-heading"><Link :size="20" /><h2 id="mcp-client-title">{{ mcpConfig.token ? '客户端连接' : 'MCP 配置恢复' }}</h2></div>
+            <template v-if="mcpConfig.token">
+              <div class="mcp-connection-details"><label>MCP 地址<input :value="mcpConfig.url" readonly spellcheck="false" /></label><label>Bearer 令牌<input :value="mcpConfig.token" readonly spellcheck="false" /></label><label>通用连接 JSON<textarea :value="mcpConnectionConfig" readonly rows="5" spellcheck="false" /></label><label>Codex config.toml<textarea :value="mcpCodexConfig" readonly rows="3" spellcheck="false" /></label><p class="mcp-connection-note subtle">此服务只监听 127.0.0.1，Codex 必须能访问运行 Pulsar 的同一台机器和本机网络环境。正常重启 Pulsar 会保留令牌；手动重新生成令牌后，请更新这段配置并重新加载 Codex MCP。</p></div>
+              <div class="settings-actions mcp-settings-actions"><button class="button" :disabled="mcpBusy || !editor.desktop" @click="copyMcpConnection"><Copy :size="14" />复制通用连接 JSON</button><button class="button" :disabled="mcpBusy || !editor.desktop" @click="copyMcpCodexConfig"><Copy :size="14" />复制 Codex 配置</button><button class="button" :disabled="mcpBusy || !editor.desktop" @click="saveMcpSettings(true)"><RefreshCw :size="14" />重新生成令牌</button></div>
+            </template>
+            <div v-else class="mcp-recovery-actions"><p class="mcp-connection-note subtle">发现已有 MCP 设置文件，但当前系统无法读取。为避免静默更换令牌，已暂停保存。若确认要丢弃不可读设置并重新配置，请执行重置。</p><button class="button" :disabled="mcpBusy || !editor.desktop" @click="saveMcpSettings(true)"><RefreshCw :size="14" />重置设置并重新生成令牌</button></div>
           </section>
           <div class="settings-form-actions settings-card--wide">
             <p v-if="mcpError" class="sidebar-message error" role="alert">{{ mcpError }}</p>

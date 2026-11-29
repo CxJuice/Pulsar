@@ -214,7 +214,7 @@ test('account verification failure restores the previous Cookie and keeps saved 
   assert.equal(fs.readFileSync(path.join(h.folder, 'credentials.bin'), 'utf8'), 'previous archive');
 });
 
-test('saved Bearer Tokens migrate through the website login and unremembered Tokens are removed', async t => {
+test('saved Bearer Tokens use website login and an unremembered Token falls back to the web session', async t => {
   const h = tokenLoginHarness(t);
   const saved = h.electron.safeStorage.encryptString(JSON.stringify({ token: `Bearer ${'0'.repeat(32)}`, projectId: 8340 }));
   fs.writeFileSync(path.join(h.folder, 'credentials.bin'), saved);
@@ -224,8 +224,9 @@ test('saved Bearer Tokens migrate through the website login and unremembered Tok
   assert.equal(h.credentialCalls[0].body.projectId, 0);
   await h.ipcHandlers.get('sc:connect')({}, '1'.repeat(32), false, 0);
   assert.equal(fs.existsSync(path.join(h.folder, 'credentials.bin')), false);
-  assert.equal((await h.run('restoreConnection()')).ok, false);
+  assert.equal((await h.run('restoreConnection()')).ok, true);
   assert.equal(h.submissions.length, 2);
+  assert.equal(h.credentialCalls.at(-1).body.cookie, 'sid=new-session');
 });
 
 test('invalid Token format and concurrent logins are rejected before issuing network requests', async t => {

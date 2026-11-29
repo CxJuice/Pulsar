@@ -68,3 +68,12 @@
   box-shadow:inset 0 -1px var(--accent);
 }
 .translation-area .translation-editor textarea,.translation-highlights { font-family:var(--font-editor-translation,inherit);font-size:var(--size-editor-translation,14px);line-height:1.7; }
+.source-content.internal-scroll { min-height:0;overflow-y:auto; }
+.translation-editor.internal-scroll textarea {
+  field-sizing:fixed;
+  height:var(--translation-pane-height);
+  min-height:0;
+  overflow-y:auto;
+}
+.translation-editor.internal-scroll textarea,
+.translation-editor.internal-scroll .translation-highlights { scrollbar-gutter:stable; }

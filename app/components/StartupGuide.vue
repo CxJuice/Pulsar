@@ -23,9 +23,9 @@ const navigation = inject<WorkspaceNavigation>('workspace-navigation')!
         <template v-if="editor.connected && editor.sessionInfo.authenticated">
           <CheckCircle2 class="guide-connected-icon" :size="36" /><h2>已登录 ParaTranz</h2>
           <p v-if="editor.sessionInfo.user?.nickname || editor.sessionInfo.user?.username" class="connection-method-description">{{ editor.sessionInfo.user?.nickname || editor.sessionInfo.user?.username }}</p>
-          <p v-if="editor.sessionInfo.mode === 'token'" class="connection-method-description">API Token（备选）</p>
-          <button v-if="editor.sessionInfo.mode === 'token'" class="button primary guide-continue" :disabled="navigation.blocked" @click="navigation.showConnection = true">改用网页登录 <ArrowRight :size="16" /></button>
-          <button class="button guide-continue" :class="{ primary: editor.sessionInfo.mode !== 'token' }" :disabled="navigation.blocked" @click="navigation.finishGuide()">选择项目和文件 <ArrowRight :size="16" /></button>
+          <p v-if="editor.sessionInfo.mode === 'token'" class="connection-method-description">API Token（主要登录方式）</p>
+          <button class="button primary guide-continue" :disabled="navigation.blocked" @click="navigation.finishGuide()">选择项目和文件 <ArrowRight :size="16" /></button>
+          <button v-if="editor.sessionInfo.mode === 'token'" class="button guide-continue" :disabled="navigation.blocked" @click="navigation.showConnection = true">切换网页登录（备选） <ArrowRight :size="16" /></button>
         </template>
         <template v-else>
           <ConnectionForm :desktop="editor.desktop" :disabled="navigation.blocked" @pending="value => navigation.loginBusy = value" @connected="session => navigation.connected(0, 0, session)" />

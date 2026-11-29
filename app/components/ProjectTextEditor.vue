@@ -6,6 +6,9 @@ import type { FileInfo, ProjectInfo, StringItem, StringPage, Term } from '~/type
 import { toEditorText, toParaTranzText } from '~/utils/translationText'
 import { stageLabels } from '~/utils/text'
 import { qualityIssues } from '~/utils/quality'
+import type { QualityLocation } from '~/utils/quality'
+import { qualitySummary, resolveQualityLocation } from '~/utils/qualityPresentation'
+import QualityIssueCard from './QualityIssueCard.vue'
 
 type EditorState = UnwrapNestedRefs<ReturnType<typeof useEditor>>
 type WorkRow = {
@@ -23,9 +26,11 @@ type WorkRow = {
   termsError: string
   termsGeneration: number
   termsRequest?: Promise<void>
+  qualityExpanded: boolean
 }
 
 const props = defineProps<{ editor: EditorState; project: ProjectInfo; open: boolean }>()
+const termExemptionPatterns = inject<Ref<RegExp[]> | undefined>('workspace-term-exemption-patterns', undefined)
 const emit = defineEmits<{ close: []; pending: [value: boolean]; filesUpdated: [files: FileInfo[]] }>()
 const page = ref(1), pageSize = ref(50), pageCount = ref(1), rowCount = ref(0)
 const search = ref(''), query = ref(''), stageFilter = ref<number | null>(null)
@@ -77,7 +82,7 @@ function isLocked(row: WorkRow) { return row.base.stage === 9 || row.base.stage 
 function isDirty(row: WorkRow) {
   return toParaTranzText(row.translation) !== toParaTranzText(row.base.translation) || row.stage !== row.base.stage
 }
-function rowQualityIssues(row: WorkRow) { return isDirty(row) ? qualityIssues(row.base.original, row.translation, row.base.key, row.terms || []) : [] }
+function rowQualityIssues(row: WorkRow) { return isDirty(row) ? qualityIssues(row.base.original, row.translation, row.base.key, row.terms || [], termExemptionPatterns?.value) : [] }
 async function ensureRowTerms(row: WorkRow) {
   if (row.terms) return
   if (row.termsRequest) return row.termsRequest
@@ -112,7 +117,7 @@ function rowFor(item: StringItem): WorkRow {
   }
   const draftKey = props.project.id + '/' + item.id
   const draft = props.editor.drafts[draftKey]
-  const row: WorkRow = {
+  const row = reactive<WorkRow>({
     projectId: props.project.id,
     base: item,
     translation: toEditorText(draft?.translation ?? item.translation),
@@ -126,7 +131,8 @@ function rowFor(item: StringItem): WorkRow {
     termsBusy: false,
     termsError: '',
     termsGeneration: 0,
-  }
+    qualityExpanded: true,
+  })
   workById.set(item.id, row)
   if (draft && isDirty(row)) void ensureRowTerms(row)
   return row
@@ -184,6 +190,29 @@ function updateRow(row: WorkRow) {
   }
   clearTimeout(draftTimers.get(row.base.id))
   draftTimers.set(row.base.id, setTimeout(() => { void persistDraft(row).catch(() => {}) }, 450))
+}
+
+function rowField(row: WorkRow) { return dialogRoot.value?.querySelector<HTMLTextAreaElement>(`textarea[data-quality-string-id="${row.base.id}"]`) }
+async function locateRowQuality(row: WorkRow, location: QualityLocation) {
+  if (!canEdit.value || busy.value || savingAll.value || isLocked(row) || row.saving || row.reloading) return
+  const selected = resolveQualityLocation(location, row.translation)
+  if (!selected) return
+  await nextTick()
+  const field = rowField(row)
+  if (!field || field.disabled || field.value !== row.translation) return
+  field.focus({ preventScroll: true })
+  field.setSelectionRange(selected.start, selected.end)
+  field.scrollIntoView({ block: 'nearest' })
+}
+async function insertRowQuality(row: WorkRow, token: string) {
+  if (!canEdit.value || busy.value || savingAll.value || isLocked(row) || row.saving || row.reloading) return
+  const field = rowField(row), start = field?.selectionStart ?? row.translation.length, end = field?.selectionEnd ?? start
+  const inserted = toEditorText(token)
+  row.translation = row.translation.slice(0, start) + inserted + row.translation.slice(end)
+  updateRow(row)
+  await nextTick()
+  field?.focus({ preventScroll: true })
+  field?.setSelectionRange(start + inserted.length, start + inserted.length)
 }
 
 async function persistDraft(row: WorkRow) {
@@ -409,8 +438,18 @@ onBeforeUnmount(() => {
               <tr v-else-if="!rows.length"><td colspan="4" class="project-text-empty">{{ error ? '加载失败，请检查连接后重试。' : '没有符合条件的文本。' }}</td></tr>
               <tr v-for="row in rows" :key="row.base.id" :class="{ 'project-text-row-dirty': isDirty(row), 'project-text-row-locked': isLocked(row) }">
                 <td class="project-text-key"><strong>{{ row.base.key || '#' + row.base.id }}</strong><small>{{ fileName(row.base) }}</small></td>
-                <td class="project-text-source">{{ row.base.original }}</td>
-                <td class="project-text-translation"><textarea v-model="row.translation" :aria-label="'编辑 ' + (row.base.key || row.base.id) + ' 的译文'" :disabled="busy || row.saving || row.reloading || isLocked(row) || !canEdit" rows="3" @input="updateRow(row)" /><small v-if="isLocked(row)" class="project-text-lock">此词条已锁定</small><small v-else-if="row.draftState === 'saved' && isDirty(row)" class="project-text-draft">草稿已保存</small><small v-else-if="row.draftState === 'pending' && isDirty(row)" class="project-text-draft">正在保存草稿…</small><small v-if="isDirty(row) && row.termsBusy" class="project-text-draft">正在检查术语…</small><small v-if="isDirty(row) && row.termsError" class="project-text-qa" role="status">{{ row.termsError }}</small><small v-if="rowQualityIssues(row).length" class="project-text-qa" role="status">QA 提示：{{ rowQualityIssues(row).map(issue => issue.message).join('；') }}</small><small v-if="row.error" class="project-text-row-error" role="alert">{{ row.error }}</small><button v-if="hasVersionConflict(row)" class="project-text-reload" :disabled="row.reloading || row.saving" @click="reloadRemote(row)"><LoaderCircle v-if="row.reloading" class="spin" :size="12" />载入最新版本并保留此译文</button></td>
+                <td class="project-text-source">{{ toEditorText(row.base.original) }}</td>
+                <td class="project-text-translation">
+                  <textarea v-model="row.translation" :data-quality-string-id="row.base.id" :aria-label="'编辑 ' + (row.base.key || row.base.id) + ' 的译文'" :disabled="busy || row.saving || row.reloading || isLocked(row) || !canEdit" rows="3" @input="updateRow(row)" />
+                  <small v-if="isLocked(row)" class="project-text-lock">此词条已锁定</small><small v-else-if="row.draftState === 'saved' && isDirty(row)" class="project-text-draft">草稿已保存</small><small v-else-if="row.draftState === 'pending' && isDirty(row)" class="project-text-draft">正在保存草稿…</small>
+                  <small v-if="isDirty(row) && row.termsBusy" class="project-text-draft" role="status">正在检查术语…</small>
+                  <div v-if="isDirty(row) && row.termsError" class="project-text-qa" :title="row.termsError" role="status">术语检查失败<button type="button" class="qa-retry" :disabled="row.termsBusy" @click="ensureRowTerms(row)">重试</button></div>
+                  <button v-if="rowQualityIssues(row).length" type="button" class="project-text-qa-toggle" :aria-expanded="row.qualityExpanded" :aria-controls="`qa-row-${row.projectId}-${row.base.id}`" @click="row.qualityExpanded = !row.qualityExpanded">{{ qualitySummary(rowQualityIssues(row)) }} · {{ row.qualityExpanded ? '收起' : '查看' }}</button>
+                  <div v-if="row.qualityExpanded && rowQualityIssues(row).length" :id="`qa-row-${row.projectId}-${row.base.id}`" class="project-text-qa-details qa-panel">
+                    <QualityIssueCard v-for="issue in rowQualityIssues(row)" :key="`${row.projectId}/${row.base.id}/${issue.type}`" :issue="issue" :allow-insert="canEdit && !busy && !savingAll && !isLocked(row) && !row.saving && !row.reloading" :allow-locate="canEdit && !busy && !savingAll && !isLocked(row) && !row.saving && !row.reloading" @insert="insertRowQuality(row, $event)" @locate="locateRowQuality(row, $event)" />
+                  </div>
+                  <small v-if="row.error" class="project-text-row-error" role="alert">{{ row.error }}</small><button v-if="hasVersionConflict(row)" class="project-text-reload" :disabled="row.reloading || row.saving" @click="reloadRemote(row)"><LoaderCircle v-if="row.reloading" class="spin" :size="12" />载入最新版本并保留此译文</button>
+                </td>
                 <td class="project-text-action"><button class="button compact" :disabled="!isDirty(row) || row.saving || row.reloading || busy || !canEdit || isLocked(row)" :aria-label="'保存 ' + (row.base.key || row.base.id)" @click="saveOne(row)"><LoaderCircle v-if="row.saving" class="spin" :size="14" /><Save v-else :size="14" />保存</button></td>
               </tr>
             </tbody>

@@ -39,7 +39,7 @@
 .suggestion-card,.memory-result-card { contain-intrinsic-size:auto 200px; }
 .sidebar-file { content-visibility:auto;contain-intrinsic-size:auto 76px; }
 .sidebar-progress>span,.progress-track>span { transition:width var(--motion-default-spatial-duration) var(--motion-default-spatial-easing); }
-.translation-area textarea { field-sizing:content;min-height:160px;height:auto;overflow-y:hidden; }
+.translation-area textarea { field-sizing:content;min-height:160px;height:var(--translation-fit-height,auto);overflow-y:hidden; }
 .aux-content { min-height:240px; }
 
 .fade-enter-active,.fade-leave-active { transition:opacity var(--motion-fast-effects-duration) var(--motion-fast-effects-easing); }

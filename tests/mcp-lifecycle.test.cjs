@@ -122,6 +122,35 @@ test('concurrent lifecycle starts close the replaced listener instead of leaking
   const response = await fetch(`http://127.0.0.1:${ports[1]}/mcp`); assert.equal(response.status, 401); await response.text();
 });
 
+test('MCP settings keep the saved token unless rotation is explicit', async t => {
+  const h = createMcpHarness(); t.after(() => h.cleanup());
+  const originalToken = 'x'.repeat(43);
+  h.run(`persistMcpSettings({ ...defaultMcpSettings(), enabled: false, token: '${originalToken}' })`);
+  const settings = JSON.parse(JSON.stringify(h.run('readMcpSettings()')));
+  const saved = await h.call('saveMcpSettings', settings);
+  assert.equal(saved.token, originalToken);
+  const rotated = await h.call('saveMcpSettings', { ...settings, rotateToken: true });
+  assert.notEqual(rotated.token, originalToken);
+  assert.equal(h.run('readMcpSettings().token'), rotated.token);
+});
+
+test('unreadable MCP settings block silent token replacement until explicit reset', async t => {
+  const h = createMcpHarness(); t.after(() => h.cleanup());
+  const originalToken = 'x'.repeat(43);
+  h.run(`persistMcpSettings({ ...defaultMcpSettings(), enabled: false, token: '${originalToken}' })`);
+  const settingsPath = require('node:path').join(h.folder, 'mcp-settings.bin');
+  const originalFile = require('node:fs').readFileSync(settingsPath);
+  h.run("require('electron').safeStorage.decryptString = () => { throw new Error('mock key mismatch'); }");
+  assert.match(h.run('readMcpSettings(); mcpSettingsLoadError'), /无法解密或解析/);
+  const input = JSON.parse(JSON.stringify(h.run('defaultMcpSettings()')));
+  await assert.rejects(h.call('saveMcpSettings', input), /为避免静默更换令牌/);
+  assert.deepEqual(require('node:fs').readFileSync(settingsPath), originalFile);
+  const reset = await h.call('saveMcpSettings', { ...input, rotateToken: true });
+  assert.notEqual(reset.token, originalToken);
+  h.run("require('electron').safeStorage.decryptString = value => value.toString()");
+  assert.equal(h.run('readMcpSettings().token'), reset.token);
+});
+
 test('canceling one consumer preserves the shared session read for another consumer', async t => {
   const h = createMcpHarness(), started = deferred(), gate = deferred();
   t.after(() => h.cleanup());

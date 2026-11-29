@@ -1,4 +1,4 @@
-const { app, BrowserWindow, WebContentsView, ipcMain, protocol, session, net, safeStorage, clipboard, dialog, shell, screen } = require('electron');
+const { app, BrowserWindow, WebContentsView, ipcMain, protocol, session, safeStorage, clipboard, dialog, shell, screen, net } = require('electron');
 const { autoUpdater } = require('electron-updater');
 const { spawn } = require('node:child_process');
 const { randomBytes, createHash } = require('node:crypto');
@@ -25,6 +25,9 @@ if (smoke) {
   const smokeFolder = process.env.SCKIT_SMOKE_PATH || path.join(app.getAppPath(), 'artifacts');
   fs.mkdirSync(path.join(smokeFolder, 'profile'), { recursive: true });
   app.setPath('userData', path.join(smokeFolder, 'profile'));
+} else if (devUrl) {
+  // Keep the source-run editor isolated from an installed Pulsar instance.
+  app.setPath('userData', path.join(app.getPath('appData'), 'sc-translate-kit-dev'));
 } else {
   // Keep the existing profile path when the displayed product and package names change.
   app.setPath('userData', path.join(app.getPath('appData'), 'sc-translate-kit'));
@@ -231,19 +234,32 @@ function mcpAssertSession(session) {
   if (session?._mcpGeneration !== mcpConnectionGeneration) throw new Error('ParaTranz 连接已变更，请重新读取词条后再操作');
 }
 const MCP_SUBMISSION_STAGES = [0, 1, 2, 3, 5];
-function defaultMcpSettings() { return { enabled: false, port: DEFAULT_MCP_PORT, token: '', defaultPrompt: DEFAULT_MCP_PROMPT, textCountMode: 'automatic', textCount: 25, permissions: { readWorkspace: true, queryTranslationContext: true, allowBackgroundAccess: true, syncWithFrontend: true, prefillDrafts: true, overwriteExistingTranslations: false, saveToParaTranz: false, saveStages: [1] } }; }
+let mcpSettingsLoadError = '';
+function setMcpSettingsLoadError(error) {
+  if (mcpSettingsLoadError === error) return;
+  mcpSettingsLoadError = error;
+  if (error) log(`MCP settings unavailable: ${error}`);
+}
+function defaultMcpSettings() { return { enabled: false, port: DEFAULT_MCP_PORT, token: '', defaultPrompt: DEFAULT_MCP_PROMPT, textCountMode: 'manual', textCount: 1, permissions: { readWorkspace: true, queryTranslationContext: true, allowBackgroundAccess: true, syncWithFrontend: true, prefillDrafts: true, overwriteExistingTranslations: false, saveToParaTranz: false, saveStages: [1] } }; }
 function readMcpSettings() {
-  if (!safeStorage.isEncryptionAvailable()) return defaultMcpSettings();
+  const fileExists = fs.existsSync(mcpSettingsFile());
+  if (!safeStorage.isEncryptionAvailable()) {
+    setMcpSettingsLoadError(fileExists ? 'MCP 设置文件存在，但系统安全存储不可用；已保存设置未被覆盖' : '');
+    return defaultMcpSettings();
+  }
   try {
     const stored = JSON.parse(safeStorage.decryptString(fs.readFileSync(mcpSettingsFile())));
     const port = Number(stored.port);
+    const token = typeof stored.token === 'string' && /^[A-Za-z0-9_-]{40,100}$/.test(stored.token) ? stored.token : '';
+    const usesLegacyDefaultTextCount = stored.textCountMode === 'automatic' && stored.textCount === 25;
+    setMcpSettingsLoadError(fileExists && !token ? 'MCP 设置文件缺少有效令牌；已保存设置未被覆盖' : '');
     return {
       enabled: stored.enabled === true,
       port: Number.isInteger(port) && port >= 1024 && port <= 65535 ? port : DEFAULT_MCP_PORT,
-      token: typeof stored.token === 'string' && /^[A-Za-z0-9_-]{40,100}$/.test(stored.token) ? stored.token : '',
+      token,
       defaultPrompt: typeof stored.defaultPrompt === 'string' && stored.defaultPrompt.length <= 16000 && stored.defaultPrompt !== LEGACY_DEFAULT_MCP_PROMPT && stored.defaultPrompt !== PREVIOUS_DEFAULT_MCP_PROMPT && stored.defaultPrompt !== PREVIOUS_CURRENT_MCP_PROMPT && stored.defaultPrompt !== PREVIOUS_ACTIVE_MCP_PROMPT && stored.defaultPrompt !== PREVIOUS_PERMISSION_REFRESH_MCP_PROMPT && stored.defaultPrompt !== PREVIOUS_UNBATCHED_MCP_PROMPT && stored.defaultPrompt !== PREVIOUS_BATCH_MCP_PROMPT ? stored.defaultPrompt : DEFAULT_MCP_PROMPT,
-      textCountMode: stored.textCountMode === 'manual' ? 'manual' : 'automatic',
-      textCount: Number.isInteger(stored.textCount) && stored.textCount >= 1 && stored.textCount <= 50 ? stored.textCount : 25,
+      textCountMode: usesLegacyDefaultTextCount ? 'manual' : stored.textCountMode === 'automatic' ? 'automatic' : 'manual',
+      textCount: usesLegacyDefaultTextCount ? 1 : Number.isInteger(stored.textCount) && stored.textCount >= 1 && stored.textCount <= 50 ? stored.textCount : 1,
       permissions: {
         readWorkspace: stored.permissions?.readWorkspace !== false,
         queryTranslationContext: stored.permissions?.queryTranslationContext !== false,
@@ -257,7 +273,10 @@ function readMcpSettings() {
           : [1],
       },
     };
-  } catch { return defaultMcpSettings(); }
+  } catch {
+    setMcpSettingsLoadError(fileExists ? 'MCP 设置文件无法解密或解析；已保存设置未被覆盖' : '');
+    return defaultMcpSettings();
+  }
 }
 function persistMcpSettings(settings) {
   if (!safeStorage.isEncryptionAvailable()) throw new Error('当前系统没有可用的安全存储，无法保存 MCP 访问令牌');
@@ -279,7 +298,7 @@ function publicMcpSettings(settings = readMcpSettings()) {
     running: mcpServerState === 'running' && Boolean(mcpServerHandle),
     lifecycle: mcpServerState,
     url: `http://127.0.0.1:${mcpServerPort || settings.port}/mcp`,
-    error: mcpServerError,
+    error: mcpSettingsLoadError || mcpServerError,
     activeRequests: Math.max(status.activeRequests, mcpOperations.count()),
     lastRequestAt: status.lastRequestAt || mcpLastRequestAt,
   };
@@ -366,6 +385,7 @@ async function applyMcpSettings(input) {
   const saveStages = [...new Set(rawSaveStages)];
   if (permissions.saveToParaTranz && saveStages.length === 0) throw new Error('启用 ParaTranz 直存时，至少选择一个可提交状态');
   if (input.defaultPrompt !== undefined && (typeof input.defaultPrompt !== 'string' || input.defaultPrompt.length > 16000)) throw new Error('MCP 默认提示词必须是 16000 字以内的文本');
+  if (mcpSettingsLoadError && input.rotateToken !== true) throw new Error(`${mcpSettingsLoadError}。为避免静默更换令牌，本次设置未保存；确认重置后请使用“重新生成令牌”。`);
   const token = input.rotateToken === true || !previous.token ? randomBytes(32).toString('base64url') : previous.token;
   const settings = { enabled: input.enabled, port, token, defaultPrompt: typeof input.defaultPrompt === 'string' ? input.defaultPrompt : previous.defaultPrompt, textCountMode, textCount, permissions: {
     readWorkspace: permissions.readWorkspace,
@@ -383,6 +403,7 @@ async function applyMcpSettings(input) {
     if (!policy.ok) throw new Error(policy.message);
   }
   persistMcpSettings(settings);
+  setMcpSettingsLoadError('');
   const serverConfigurationChanged = previous.enabled !== settings.enabled ||
     previous.port !== settings.port || previous.token !== settings.token ||
     previous.defaultPrompt !== settings.defaultPrompt || Boolean(mcpServerHandle) !== settings.enabled;
@@ -2404,16 +2425,28 @@ async function restoreConnection() {
   const intent = connectionIntent;
   let preferred;
   try { preferred = JSON.parse(fs.readFileSync(connectionPreferenceFile(), 'utf8')).mode; } catch { /* Keep legacy saved connections. */ }
-  if (preferred === 'session') { await restoreLoginSession(intent); return cookieConnection(0, 8, intent); }
-  if (safeStorage.isEncryptionAvailable() && fs.existsSync(credentialFile())) {
+  const restoreSavedToken = async () => {
+    if (!safeStorage.isEncryptionAvailable() || !fs.existsSync(credentialFile())) return null;
     try {
       const saved = JSON.parse(safeStorage.decryptString(fs.readFileSync(credentialFile())));
       return await tokenConnection(saved.token, 0, intent);
-    } catch { log('Saved token could not be restored'); }
+    } catch { log('Saved token could not be restored'); return null; }
+  };
+  if (preferred === 'session') {
+    await restoreLoginSession(intent);
+    const webResult = await cookieConnection(0, 8, intent);
+    if (webResult.ok || intent !== connectionIntent) return webResult;
+    const tokenResult = await restoreSavedToken();
+    return tokenResult || webResult;
   }
-  if (preferred === 'token') return { ok: false, message: '请重新输入未记住的 API Token' };
+  const tokenResult = await restoreSavedToken();
+  if (tokenResult?.ok || tokenResult?.status === 499) return tokenResult;
   await restoreLoginSession(intent);
-  return cookieConnection(0, 4, intent);
+  const webResult = await cookieConnection(0, 4, intent);
+  if (webResult.ok || intent !== connectionIntent) return webResult;
+  if (tokenResult) return tokenResult;
+  if (preferred === 'token') return { ok: false, message: '请重新输入未记住的 API Token' };
+  return webResult;
 }
 function allowLoginNavigation(url) {
   try { const parsed = new URL(url); return parsed.protocol === 'https:' && ['paratranz.cn', 'github.com'].includes(parsed.hostname); }

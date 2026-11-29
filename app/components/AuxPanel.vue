@@ -648,23 +648,25 @@ onBeforeUnmount(() => {
   window.scKit?.translatorView({ visible: false, bounds: null })
   window.scKit?.auxCustomizationOverlay({ visible: false, bounds: null, items: [], theme: {} })
 })
-const historyComparisonCache = new WeakMap<HistoryEntry, HistoryComparison | null>()
+const historyComparisonCache = new WeakMap<HistoryEntry, { breaks: boolean; result: HistoryComparison | null }>()
 function historyComparison(entry: HistoryEntry) {
-  if (historyComparisonCache.has(entry)) return historyComparisonCache.get(entry) ?? null
+  const breaks = props.breaks !== false
+  const cached = historyComparisonCache.get(entry)
+  if (cached?.breaks === breaks) return cached.result
   let target = entry.target
   if (typeof target === 'string') { try { target = JSON.parse(target) } catch { target = undefined } }
-  const formatValue = (value: unknown): string | null => {
-    if (typeof value === 'string') return value
+  const formatValue = (value: unknown, translation = false): string | null => {
+    if (typeof value === 'string') return translation ? (breaks ? toEditorText(value) : toParaTranzText(value)) : value
     if (value === undefined || value === null) return null
     try { return JSON.stringify(value, null, 2) ?? String(value) } catch { return String(value) }
   }
   const targetTranslation = typeof target === 'object' ? target?.translation : undefined
-  const previous = entry.field === 'translation' ? formatValue(entry.from) : null
+  const previous = entry.field === 'translation' ? formatValue(entry.from, true) : null
   const current = formatValue(entry.field === 'translation'
     ? entry.to ?? entry.translation ?? targetTranslation
-    : entry.translation ?? targetTranslation)
+    : entry.translation ?? targetTranslation, true)
   const result = compareHistoryText(previous, current)
-  historyComparisonCache.set(entry, result)
+  historyComparisonCache.set(entry, { breaks, result })
   return result
 }
 const tabs = [

@@ -9,21 +9,20 @@
 .guide-features h2 { font-size:14px;font-weight:500;line-height:1.6; }
 .guide-login-card { padding:30px;border:1px solid var(--border);border-radius:14px;background:var(--bg);box-shadow:0 8px 32px #17172f08; }
 .guide-login-card h2 { font-size:20px;font-weight:600;margin-top:18px; }
-.web-login-heading { display:flex;align-items:center;gap:9px; }
-.web-login-heading strong { font-size:16px;font-weight:600; }
-.web-login-heading>span { padding:3px 7px;border-radius:4px;background:var(--accent-soft);color:var(--accent);font-size:10px; }
+.connection-method-heading { display:flex;align-items:center;gap:9px; }
+.connection-method-heading strong { font-size:16px;font-weight:600; }
+.connection-method-heading>span { padding:3px 7px;border-radius:4px;background:var(--accent-soft);color:var(--accent);font-size:10px; }
 .connection-method-description { font-size:12px;color:var(--secondary);line-height:1.9;margin-top:12px; }
 .connection-form .login-button { min-height:42px;margin-top:20px; }
 .connection-form .connection-progress-hint { min-height:0;margin-top:10px; }
-.token-fallback { border-top:1px solid var(--border);margin-top:22px; }
-.token-fallback>.folder-toggle { display:flex;align-items:center;gap:8px;color:var(--secondary);padding:16px 0;font-size:12px; }
-.token-fallback>.folder-toggle:hover:not(:disabled) { color:var(--accent); }
-.token-fallback>.folder-toggle>small { font-size:10px;color:var(--muted);margin-left:auto; }
-.token-fallback>.folder-toggle>svg:last-child { transition:transform var(--motion-fast-spatial-duration) var(--motion-fast-spatial-easing); }
-.token-fallback>.folder-toggle>svg.expanded { transform:rotate(180deg); }
-.token-fallback-content { padding:0 2px 14px; }
-.token-fallback-content>.connection-method-description { margin-top:0;margin-bottom:16px; }
-.token-fallback-content .token-options { align-items:flex-start;flex-wrap:wrap;row-gap:12px; }
+.web-fallback { border-top:1px solid var(--border);margin-top:22px; }
+.web-fallback>.folder-toggle { display:flex;align-items:center;gap:8px;color:var(--secondary);padding:16px 0;font-size:12px; }
+.web-fallback>.folder-toggle:hover:not(:disabled) { color:var(--accent); }
+.web-fallback>.folder-toggle>small { font-size:10px;color:var(--muted);margin-left:auto; }
+.web-fallback>.folder-toggle>svg:last-child { transition:transform var(--motion-fast-spatial-duration) var(--motion-fast-spatial-easing); }
+.web-fallback>.folder-toggle>svg.expanded { transform:rotate(180deg); }
+.web-fallback-content { padding:0 2px 14px; }
+.web-fallback-content>.connection-method-description { margin-top:0;margin-bottom:16px; }
 
 
 .guide-connected-icon { color:var(--green); }

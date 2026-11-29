@@ -50,6 +50,7 @@ const termRecognitionEnabled = ref(true)
 const termExemptionRules = ref([...defaultTermExemptionRules])
 const defaultTermExemptionPatterns = compileTermExemptionRules(defaultTermExemptionRules).patterns
 const termExemptionPatterns = shallowRef(defaultTermExemptionPatterns)
+watchEffect(() => { editor.qualityTermExemptionPatterns = termExemptionPatterns.value })
 if (import.meta.client) {
   try { termRecognitionEnabled.value = localStorage.getItem('sckit-term-recognition-enabled') !== '0' }
   catch { /* Keep term recognition enabled when local storage is unavailable. */ }
