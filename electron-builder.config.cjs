@@ -1,6 +1,11 @@
 const { URL } = require('node:url');
 const packageConfig = require('./package.json').build;
 
+// The legacy glob used by asar can skip ignore rules in brace-containing roots.
+if (/[{}]/.test(__dirname) || /[{}]/.test(process.cwd())) {
+  throw new Error('Use a packaging directory without braces to preserve file exclusions');
+}
+
 const input = process.env.SCKIT_UPDATE_URL;
 if (input) {
   let base;

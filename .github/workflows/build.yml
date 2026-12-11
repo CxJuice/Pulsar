@@ -127,6 +127,14 @@ jobs:
             mac) npx electron-builder --config electron-builder.config.cjs --mac dmg zip --${{ matrix.arch }} --publish never --config.directories.output=release/ci ;;
             linux) npx electron-builder --config electron-builder.config.cjs --linux AppImage deb rpm tar.gz --${{ matrix.arch }} --publish never --config.directories.output=release/ci ;;
           esac
+      - name: Verify macOS hardened runtime and Electron startup
+        if: github.event_name == 'workflow_dispatch' && matrix.platform == 'mac'
+        run: |
+          app="$(find release/ci -name Pulsar.app -type d -print -quit)"
+          test -n "$app"
+          codesign --verify --deep --strict "$app"
+          codesign --display --verbose=4 "$app" 2>&1 | grep 'flags=.*runtime'
+          ELECTRON_RUN_AS_NODE=1 "$app/Contents/MacOS/Pulsar" -e 'console.log(process.versions.electron)'
       - name: Collect packages and checksums
         if: github.event_name == 'workflow_dispatch'
         run: python scripts/ci_artifacts.py
@@ -157,6 +165,8 @@ jobs:
     permissions:
       contents: write
       actions: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -166,6 +176,11 @@ jobs:
           pattern: Pulsar-*
           path: release-assets
           merge-multiple: true
+      - name: Attest desktop packages and update metadata
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: 'release-assets/*'
+          create-storage-record: false
       - name: Mirror complete release and update feeds to Cloudflare R2
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}

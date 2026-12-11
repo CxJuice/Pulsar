@@ -14,7 +14,7 @@ export default defineNuxtConfig({
     rollupConfig: {
       plugins: [{
         name: 'resolve-nitro-cache-driver-file-url',
-        resolveId(id) {
+        resolveId(id: string) {
           return id === nitroCacheDriverUrl ? nitroCacheDriverPath : null
         },
       }],
