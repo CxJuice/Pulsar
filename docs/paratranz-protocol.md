@@ -27,7 +27,7 @@
 
 建议响应为数组，包含 `original,translation,key,id,project,matching,contains`。`contains=1` 代表包含匹配，不能把它的 `matching` 与普通相似匹配直接比较。术语响应为数组，包含 `term,translation,pos,note,match`。
 
-当前应用请求建议时使用 `rate=0`，避免服务器最低匹配率提前过滤候选；仍遵守串行请求与 30 秒缓存。对返回的每条候选使用现成 `leven@4.1.0` 库计算完整原文的标准归一化 Levenshtein 相似度：`1 - distance / max(lengthA, lengthB)`，插入、删除、替换的成本均为 1。显示和排序均采用本地分数，低于 70% 和空原文/空译文的结果被过滤。相同分数按词条 ID 排序。
+当前应用请求建议时使用 `rate=0`，避免服务器最低匹配率提前过滤候选；仍遵守串行请求与 30 秒缓存。对返回的每条候选使用现成 `leven@4.1.0` 库计算完整原文的标准归一化 Levenshtein 相似度：`1 - distance / max(lengthA, lengthB)`，插入、删除、替换的成本均为 1。显示和排序均采用本地分数，建议面板排除空原文，不设置最低分。同分按词条 ID 排序。MCP 的 `matching` 和 `localMatching` 均返回本地计算的 0 到 1 的比值。
 
 没有自行设置词权重、停用词、短语窗口、锚点或额外包含加分，也不采用服务器 `matching`、`contains` 决定建议分类。大小写、符号、空白、标签和变量原样参与计算。只有完整字符串一致才是 100%；短名称里的单个词或数字不能因子串相等得到 100%。术语匹配仍使用术语接口，与翻译记忆建议分开。算法依据和库选择见 [算法选型](matching-algorithm.md)。
 

@@ -64,7 +64,7 @@ function createMcpHarness({ legacy = false, latency = 0, count = 25 } = {}) {
     if (endpoint === '/rpc/string') return readString(body.stringId);
     if (endpoint === '/rpc/strings') { state.listPayloads.push(body); return { results: [], rowCount: 0, page: 1 }; }
     if (endpoint === '/rpc/terms') return [{ term: 'source', translation: '原文' }];
-    if (endpoint === '/rpc/suggestions') return [{ original: 'source', translation: '原文' }];
+    if (endpoint === '/rpc/suggestions') return state.suggestions ?? [{ original: 'source', translation: '原文' }];
     if (endpoint === '/rpc/drafts') {
       counts.draftReads++; if (state.onDraftRead) await state.onDraftRead();
       if (body.accountId !== state.account) throw Object.assign(new Error('草稿账号不一致'),{status:403});

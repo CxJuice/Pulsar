@@ -860,8 +860,8 @@ export function useEditor() {
     suggestionsBusy.value = true; suggestionsError.value = ''
     const promise = (async () => {
       try {
-        const matched = await suggestionsCache.load(key, () => fetchSuggestions(item))
-        if (sequence === auxSequence) { suggestions.value = matched; suggestionsLoaded = true }
+        const matched = await suggestionsFor(item)
+        if (sequence === auxSequence && selected.value && auxiliaryKey(selected.value) === key) { suggestions.value = matched; suggestionsLoaded = true }
       } catch (reason) { if (sequence === auxSequence) suggestionsError.value = (reason as Error).message }
       finally { if (sequence === auxSequence) { suggestionsBusy.value = false; suggestionsRequest = undefined } }
     })()
@@ -870,8 +870,11 @@ export function useEditor() {
     if (suggestionsRequest?.sequence === sequence) suggestionsRequest = undefined
     if (force) scheduleNextPrefetch()
   }
-  function suggestionsFor(item: StringItem): Promise<Suggestion[]> {
-    return suggestionsCache.load(auxiliaryKey(item), () => fetchSuggestions(item))
+  async function suggestionsFor(item: StringItem, source = item.original): Promise<Suggestion[]> {
+    const snapshot = { ...item }
+    const rows = await suggestionsCache.load(auxiliaryKey(snapshot), () => fetchSuggestions(snapshot))
+    // A selection or edited input must be ranked before taking the top N.
+    return source === snapshot.original ? rows : matchSuggestions(rows, source)
   }
   async function fetchSuggestions(item: StringItem) {
     const [data, disputed] = await Promise.all([
@@ -937,7 +940,7 @@ export function useEditor() {
     const upcoming = next, key = auxiliaryKey(upcoming)
     await Promise.allSettled([
       termsCache.load(key, () => api<Term[]>('terms', { projectId: upcoming.project, stringId: upcoming.id })),
-      suggestionsCache.load(key, () => fetchSuggestions(upcoming)),
+      suggestionsFor(upcoming),
     ])
   }
   watch([selected, nextLocalItem, sort, page, pageSize, stageFilter, search, searchMode, fileId, listBusy, initializing, reloadBusy], scheduleNextPrefetch)
@@ -967,15 +970,22 @@ export function useEditor() {
     if (panel.value === 'suggestions') await loadSuggestions(force)
     else if (panel.value === 'history') await loadHistory(force)
   }
-  function scheduleAux() {
-    ++auxSequence; ++historySequence
-    suggestions.value = []; history.value = []
-    suggestionsError.value = ''; historyError.value = ''
-    suggestionsLoaded = false; historyLoaded = false
-    suggestionsRequest = undefined; historyRequest = undefined
-    suggestionsBusy.value = false; historyBusy.value = false
-    // Suggestions start on every selection, including while QA or terms is open.
+  function scheduleSuggestions() {
+    ++auxSequence
+    suggestions.value = []; suggestionsError.value = ''
+    suggestionsLoaded = false; suggestionsRequest = undefined; suggestionsBusy.value = false
     void loadSuggestions()
+  }
+  // Detail verification and save callbacks can replace a row without calling choose().
+  watch([() => selected.value?.project, () => selected.value?.id, () => selected.value?.original],
+    ([projectId, id, original], [oldProject, oldId, oldOriginal]) => {
+      if (id !== undefined && id === oldId && projectId === oldProject && original !== oldOriginal) scheduleSuggestions()
+    }, { flush: 'sync' })
+  function scheduleAux() {
+    scheduleSuggestions()
+    ++historySequence
+    history.value = []; historyError.value = ''
+    historyLoaded = false; historyRequest = undefined; historyBusy.value = false
     if (panel.value === 'history') void loadHistory()
   }
   watch(panel, () => { void loadAux(false) })

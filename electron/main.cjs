@@ -1,5 +1,6 @@
 const { app, BrowserWindow, WebContentsView, ipcMain, protocol, session, safeStorage, clipboard, dialog, shell, screen, net } = require('electron');
 const { autoUpdater } = require('electron-updater');
+const { sourceSimilarity, similarityPercent } = require('./source-similarity.mjs');
 const { spawn } = require('node:child_process');
 const { randomBytes, createHash } = require('node:crypto');
 const http = require('node:http');
@@ -733,7 +734,7 @@ function postTranslationJson(target, headers, payload, agent, signal) {
 function boundedPromptText(value, limit) {
   return typeof value === 'string' ? value.slice(0, limit) : '';
 }
-function llmPromptContext(input, settings) {
+function llmPromptContext(input, settings, source, exemplar) {
   const context = input && typeof input === 'object' && !Array.isArray(input) ? input : {};
   const result = {};
   if (settings.llmContext.key) {
@@ -746,8 +747,13 @@ function llmPromptContext(input, settings) {
       const original = boundedPromptText(item.original, 1200);
       const translation = boundedPromptText(item.translation, 1200);
       if (!original.trim() || !translation.trim()) return [];
-      const similarity = Number(item.similarity);
-      return [{ original, translation, similarity: Number.isFinite(similarity) ? Math.round(Math.max(0, Math.min(1, similarity)) * 100) : null }];
+      // Score before clipping. Neither the API nor IPC can supply a percentage.
+      const target = exemplar || source;
+      const similarity = similarityPercent(item.original, target, sourceSimilarity(item.original, target));
+      // A shared prefix may be reused for different sources. An exact match
+      // with its exemplar must not look like a 100% match with every variant.
+      if (exemplar && similarity === 100) return [{ original, translation, matchesExemplar: true }];
+      return [{ original, translation, similarity }];
     });
   }
   if (settings.llmContext.terms && Array.isArray(context.terms)) {
@@ -770,9 +776,9 @@ function llmPromptContext(input, settings) {
   return result;
 }
 function llmTranslationInput(source, suppliedContext, settings) {
-  const context = llmPromptContext(suppliedContext, settings);
+  const context = llmPromptContext(suppliedContext, settings, source);
   const hasShared = suppliedContext?.shared && typeof suppliedContext.shared === 'object' && !Array.isArray(suppliedContext.shared);
-  const shared = hasShared ? llmPromptContext(suppliedContext.shared, settings) : context;
+  const shared = hasShared ? llmPromptContext(suppliedContext.shared, settings, source, suppliedContext.shared.exemplar) : context;
   const reference = {};
   if (hasShared && (settings.llmContext.recommendations || settings.llmContext.terms)) {
     const exemplar = boundedPromptText(suppliedContext.shared.exemplar, 1200);
@@ -1691,25 +1697,7 @@ function mcpResolveProjectId(projectId) {
   if (projectId !== undefined) return projectId;
   return requireMcpWorkspace().project.id;
 }
-function mcpSourceSimilarity(original, current) {
-  const left = typeof original === 'string' ? original : '';
-  const right = typeof current === 'string' ? current : '';
-  const maximum = Math.max(left.length, right.length);
-  if (maximum === 0) return 1;
-  let previous = Array.from({ length: right.length + 1 }, (_, index) => index);
-  for (let i = 1; i <= left.length; i++) {
-    const next = [i];
-    for (let j = 1; j <= right.length; j++) {
-      next[j] = Math.min(
-        next[j - 1] + 1,
-        previous[j] + 1,
-        previous[j - 1] + (left[i - 1] === right[j - 1] ? 0 : 1),
-      );
-    }
-    previous = next;
-  }
-  return 1 - previous[right.length] / maximum;
-}
+
 async function mcpLoadString(projectId, stringId) {
   const result = await serviceRequest('/rpc/string', 'POST', { projectId, stringId });
   if (!result.ok || !result.data || typeof result.data !== 'object') throw new Error(result.message || '无法读取 ParaTranz 词条');
@@ -1899,10 +1887,10 @@ async function mcpGetTranslationContext(args) {
     ? suggestions.data.map((suggestion, index) => ({
       suggestion,
       index,
-      similarity: mcpSourceSimilarity(suggestion?.original, item.original),
+      similarity: sourceSimilarity(suggestion?.original, item.original),
     })).sort((left, right) => right.similarity - left.similarity || left.index - right.index)
       .slice(0, Number.isInteger(args.suggestionCount) ? Math.max(1, Math.min(20, args.suggestionCount)) : 1)
-      .map(({ suggestion }) => suggestion)
+      .map(({ suggestion, similarity }) => ({ ...suggestion, matching: similarity, localMatching: similarity }))
     : suggestions.data;
   return { projectId, stringId: args.stringId, terms: terms.data, suggestions: rankedSuggestions };
 }

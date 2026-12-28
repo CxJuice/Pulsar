@@ -108,7 +108,7 @@ export interface McpSettingsUpdate { enabled: boolean; port: number; defaultProm
 export interface McpDraftUpdate { accountId?: number; connectionEpoch?: number; projectId: number; stringId: number; draft: Draft }
 export interface McpRemoteSavedUpdate { accountId?: number; connectionEpoch?: number; projectId: number; stringId: number; item: StringItem; draftPresent: boolean; draftCleared: boolean }
 export interface TranslationSharedReference {
-  recommendations?: Array<{ original: string; translation: string; similarity?: number }>
+  recommendations?: Array<{ original: string; translation: string }>
   terms?: Array<{ term: string; translation: string; note?: string }>
   exemplar?: string
   variantTemplate?: string

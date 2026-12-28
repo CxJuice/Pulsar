@@ -184,6 +184,19 @@ test('implicit and explicit project lists both aggregate unless fileId is provid
   assert.equal(h.state.listPayloads.every(payload => payload.fileId === undefined), true);
 });
 
+test('translation context replaces upstream match rates with local full-source scores', async t => {
+  const h = createMcpHarness(); t.after(() => h.cleanup());
+  h.state.suggestions = [
+    { id: 1, original: 'source', matching: 1, localMatching: 1, contains: 1 },
+    { id: 2, original: 'source 1', matching: 0 },
+  ];
+  const { suggestions } = await h.call('mcpGetTranslationContext', { projectId: 8340, stringId: 1, suggestionCount: 2 });
+  assert.equal(suggestions[0].id, 2);
+  assert.equal(suggestions[0].matching, 1);
+  assert.equal(suggestions[1].matching, 0.75);
+  assert.equal(suggestions[1].localMatching, 0.75);
+});
+
 test('current entry rejects a changed frontend selection and background context supplies terms and suggestions', async t => {
   const h = createMcpHarness(), started = deferred(), gate = deferred(); t.after(() => h.cleanup());
   h.run('mcpWorkspaceContext = { accountId: 1, connectionEpoch: 0, project: {id: 8340}, file: {id: 20}, selected: {id: 1} }');

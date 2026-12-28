@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { UnwrapNestedRefs } from 'vue'
+import { prepareSuggestions } from '~/utils/suggestionMatch'
 import type { FileInfo, ProjectInfo, StringItem, Suggestion } from '~/types/editor'
 
 definePageMeta({ keepalive: false })
@@ -32,8 +33,8 @@ const suggestions: Suggestion[] = ([
   ['NAV_NEXT_STEP', 'Move on to the next step', '前往下一步'], ['NAV_ACCOUNT_SETTINGS', 'Account and privacy settings', '账户与隐私设置'],
   ['NAV_FIND_STRING', 'Find a project, file, or string', '查找项目、文件或词条'],
 ] as const).map(([key, original, translation], index) => ({
-    id: 424300 + index, key, original, translation, matching: 0.9 - index * 0.07,
-    localMatching: 0.9 - index * 0.07, project: { id: project.id, name: project.name },
+    id: 424300 + index, key, original, translation, matching: 0,
+    project: { id: project.id, name: project.name },
     file: { id: file.id, name: file.name }, updatedAt: '2026-10-10T00:00:00.000Z',
   }))
 
@@ -63,7 +64,7 @@ onMounted(() => {
   editor.notice = ''
   editor.draftStatus = ''
   editor.panel = 'suggestions'
-  editor.suggestions = suggestions
+  editor.suggestions = prepareSuggestions(suggestions, editor.selected.original)
   editor.suggestionsBusy = false
   editor.suggestionsError = ''
   editor.terms = [

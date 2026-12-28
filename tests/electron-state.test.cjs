@@ -553,6 +553,23 @@ test('LLM translation retries HTTP 504 with the same source and reference contex
   assert.equal(input.reference.terms[0].translation, '测试');
 });
 
+test('prompt percentages ignore IPC scores and compare full strings before clipping', t => {
+  const h = harness(t);
+  const recommendation = (source, original, similarity = 1) => {
+    h.context.sourceText = source;
+    h.context.supplied = { recommendations: [{ original, translation: '示例', similarity }] };
+    return JSON.parse(h.run('llmTranslationInput(sourceText, supplied, defaultTranslationSettings())')).reference.recommendations[0];
+  };
+  assert.equal(recommendation('RS', 'Delphi RS-10').similarity, 16);
+  assert.equal(recommendation('abcde', 'aXXXX').similarity, 20);
+  assert.equal(recommendation('Open door', 'Open door', 0).similarity, 100);
+  for (const length of [199, 1200, 3000]) {
+    const prefix = 'x'.repeat(length);
+    assert.equal(recommendation(prefix + '1', prefix + '2').similarity, 99);
+    assert.equal(recommendation(prefix + '1', prefix + '1').similarity, 100);
+  }
+});
+
 test('Chat Completions and Responses preserve the same shared prefix with independent variant details', async t => {
   const h = harness(t), bodies = [];
   const server = http.createServer((request, response) => {
@@ -582,6 +599,8 @@ test('Chat Completions and Responses preserve the same shared prefix with indepe
     const inputB = protocol === 'responses' ? b.input : b.messages[1].content;
     assert.equal(inputA.slice(0, inputA.indexOf(',"source":')), inputB.slice(0, inputB.indexOf(',"source":')));
     assert.equal(JSON.parse(inputB).source, 'Avenger Combat Helmet Blue');
+    assert.equal(JSON.parse(inputB).reference.recommendations[0].matchesExemplar, true);
+    assert.equal(JSON.parse(inputB).reference.recommendations[0].similarity, undefined);
     assert.equal(JSON.parse(inputB).entry.terms[0].translation, '蓝色');
     assert.equal(JSON.parse(inputB).entry.notes.entryContext, 'Only Blue');
     assert.equal(JSON.parse(inputB).reference.recommendations[0].translation, shared.recommendations[0].translation);

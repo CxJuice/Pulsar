@@ -5,6 +5,7 @@ import type { UnwrapNestedRefs } from 'vue'
 import type { useEditor } from '~/composables/useEditor'
 import type { AuxCustomizationAction, AuxCustomizationOverlayState, CambridgeDictionaryData, HistoryEntry, LocalUnresolvedTerm, StringItem, Suggestion, Term, TranslationLlmContextSettings, TranslationMode, TranslationPromptContext, TranslationProvider, TranslationSettings, TranslationSharedReference } from '~/types/editor'
 import { displayDate, stageLabels } from '~/utils/text'
+import { suggestionBadge } from '~/utils/suggestionMatch'
 import { toEditorText, toParaTranzText, toTranslationRequestText } from '~/utils/translationText'
 import { replaceSourceTerms } from '~/utils/termHighlights'
 import { matchLocalUnresolvedTerms, readLocalUnresolvedTerms } from '~/utils/localUnresolvedTerms'
@@ -109,7 +110,6 @@ function lookup(suggestion?: Suggestion) {
 }
 function openSuggestion(suggestion: Suggestion) { return navigation.openString(suggestion.project?.id || props.editor.project.id, suggestion.id) }
 function showOccurrences(suggestion: Suggestion) { return navigation.openOccurrences(suggestion.project?.id || props.editor.project.id, suggestion.original) }
-function matching(value: number) { return Number.isFinite(value) ? `${Math.floor(Math.min(1, Math.max(0, value)) * 100)}%` : '—' }
 function openComments() { const e = props.editor; if (e.selected) window.scKit?.openExternal(`https://paratranz.cn/projects/${e.project.id}/strings?id=${e.selected.id}`) }
 watch(dictionarySelection, value => { if (value && document.activeElement !== cambridgeSearch.value) dictionaryTerm.value = value })
 watch([activeDockPanels, translationMode, translationAccessMode, translationProvider], () => nextTick(scheduleDictionaryBounds))
@@ -361,14 +361,14 @@ function promptTerms(source: string, translationEntry: StringItem, terms: Term[]
 }
 async function loadTranslationReference(source: string, item: StringItem, includeTerms = true): Promise<TranslationSharedReference> {
   const [suggestions, terms] = await Promise.all([
-    translationLlmContext.value.recommendations ? props.editor.suggestionsFor(item) : Promise.resolve([]),
+    translationLlmContext.value.recommendations ? props.editor.suggestionsFor(item, source) : Promise.resolve([]),
     includeTerms && translationLlmContext.value.terms ? props.editor.termsFor(item) : Promise.resolve([]),
   ])
   const reference: TranslationSharedReference = {}
-  if (translationLlmContext.value.recommendations) reference.recommendations = [...suggestions]
-    .sort((first, second) => (second.localMatching ?? 0) - (first.localMatching ?? 0) || first.id - second.id)
+  if (translationLlmContext.value.recommendations) reference.recommendations = suggestions
+    .filter(suggestion => suggestion.original.trim() && suggestion.translation?.trim())
     .slice(0, translationLlmContext.value.recommendationCount)
-    .map(suggestion => ({ original: suggestion.original.slice(0, 1200), translation: suggestion.translation.slice(0, 1200), similarity: suggestion.localMatching ?? 0 }))
+    .map(suggestion => ({ original: suggestion.original, translation: suggestion.translation.slice(0, 1200) }))
   if (includeTerms && translationLlmContext.value.terms) reference.terms = promptTerms(source, item, terms)
   return reference
 }
@@ -410,7 +410,7 @@ async function requestConfiguredTranslation(source: string, translationEntry: St
         singleContextCache.load(cacheScope, translationEntry, async representative => {
           const exemplar = toTranslationRequestText(representative.original, props.breaks !== false)
           const reference = await loadTranslationReference(exemplar, representative, false)
-          return { ...reference, exemplar: exemplar.slice(0, 1200) }
+          return { ...reference, exemplar }
         }),
         translationLlmContext.value.terms ? props.editor.termsFor(translationEntry) : Promise.resolve([]),
       ])
@@ -1126,7 +1126,7 @@ function handleAuxCustomizationAction(action: AuxCustomizationAction) {
           <template v-else>
         <div v-if="!editor.suggestions.length" class="empty-state"><Lightbulb :size="34" :stroke-width="1.25" /><h3>暂无相似文本</h3></div>
         <article v-for="(suggestion, index) in editor.suggestions" :key="suggestion.id" class="suggestion-card" :class="{ 'suggestion-card-line-by-line': suggestionLineByLine }">
-          <div class="match-badge" title="本地计算的完整原文 Levenshtein 相似度"><strong>{{ matching(suggestion.localMatching ?? 0) }}</strong><span>匹配</span></div>
+          <div class="match-badge" title="本地计算的完整原文 Levenshtein 相似度"><strong>{{ suggestionBadge(suggestion, editor.selected?.original) }}</strong><span>匹配</span></div>
           <div class="suggestion-body" @contextmenu="emit('selectionContextMenu', $event)">
             <div v-if="suggestionLineByLine" class="suggestion-bilingual" :aria-label="`建议 ${index + 1} 的逐行中英对照`">
               <div class="suggestion-bilingual-heading" aria-hidden="true"><span>英文原文</span><span>简体中文</span></div>
