@@ -1,14 +1,10 @@
+import { mountEditor } from './helpers/editor-harness.mjs'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { setImmediate as tick } from 'node:timers/promises'
-import ts from 'typescript'
-import * as vue from 'vue'
 import { prepareSuggestions, suggestionBadge } from '../app/utils/suggestionMatch.ts'
-import { ListRequestCoordinator } from '../app/utils/listRequestCoordinator.ts'
-import { toParaTranzText } from '../app/utils/translationText.ts'
 
-const row = (id, original) => ({ id, project: 1, fileId: 2, stage: 0, original, translation: '' })
+const row = (id, original) => ({ id, key: 'K' + id, project: 1, fileId: 2, stage: 0, original, translation: '' })
 const candidate = (id, original) => ({ ...row(id, original), translation: '参考', matching: 1, localMatching: 1, contains: 1 })
 
 test('only identical unmodified sources get a 100% badge, regardless of upstream fields', () => {
@@ -33,25 +29,8 @@ test('only identical unmodified sources get a 100% badge, regardless of upstream
   assert.deepEqual(prepareSuggestions([candidate(1, null), candidate(2, '')], ''), [])
 })
 
-// Exercise the real composable with Vue's synchronous watches. Only replace
-// Nuxt lifecycle hooks, the desktop bridge and the worker transport.
-function compile(file) {
-  const source = readFileSync(new URL(file, import.meta.url), 'utf8')
-    .replace(/^import .+$/gm, '').replace(/^export /gm, '').replaceAll('import.meta.client', 'false')
-  return ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }).outputText
-}
-const dependencies = {
-  ref: vue.ref, shallowRef: vue.shallowRef, watch: vue.watch, computed: vue.computed, reactive: vue.reactive,
-  onMounted() {}, onBeforeUnmount() {}, usePresence: () => ({}), ListRequestCoordinator, toParaTranzText,
-  matchSuggestions: async (rows, current) => prepareSuggestions(rows, current),
-}
-const makeEditor = Function(...Object.keys(dependencies), 'window',
-  compile('../app/utils/entryAuxCache.ts') + compile('../app/composables/useEditor.ts') + '\nreturn useEditor()')
-
 for (const order of ['detail first', 'suggestions first', 'prefetched']) {
   test('same-ID source replacement invalidates the old score: ' + order, async t => {
-    const scope = vue.effectScope()
-    t.after(() => scope.stop())
     const detail = Promise.withResolvers(), old = Promise.withResolvers()
     const listRow = row(1, 'Open door'), updated = row(1, 'Close door')
     const candidates = [candidate(2, 'Open door'), candidate(3, 'door')]
@@ -59,11 +38,11 @@ for (const order of ['detail first', 'suggestions first', 'prefetched']) {
     const scKit = { async request(action) {
       if (action === 'string') return { ok: true, data: await detail.promise }
       if (action === 'suggestions') return { ok: true, data: ++requests === 1 ? await old.promise : candidates }
-      if (action === 'strings') return { ok: true, data: { results: [], pageCount: 1 } }
+      if (action === 'strings') return { ok: true, data: { results: [], rowCount: 0, pageCount: 1 } }
       if (action === 'terms') return { ok: true, data: [] }
       throw Error('Unexpected request ' + action)
     } }
-    const editor = scope.run(() => vue.reactive(makeEditor(...Object.values(dependencies), { scKit })))
+    const { editor } = mountEditor(t, scKit)
     editor.connected = true
     editor.initializing = false
     editor.sessionInfo = { authenticated: true, user: { id: 1 } }

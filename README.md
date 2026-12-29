@@ -17,6 +17,8 @@ python scripts/package_portable.py
 
 `npm run dev:web` 仅启动浏览器界面预览。`npm run package` 生成 Nuxt 静态资源和 Rust release 服务，并将它们包含到 Electron 应用中。
 
+参阅[桌面应用审计与回归验证](docs/app-audit.md)，了解草稿恢复、项目和账号隔离、性能基准及本地验证步骤。
+
 ### GitHub Actions
 
 [构建与发布](https://github.com/CxJuice/ScTranslateKit/actions/workflows/build.yml) 在推送代码、版本标签和 Pull Request 时执行各平台测试、类型检查及源码构建；手动运行时额外打包并发布以下版本：

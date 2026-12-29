@@ -45,7 +45,7 @@ AGGREGATE_CHECK = r'''async (page) => {
     await search.fill(value);
     await page.waitForFunction(({ value, count }) => {
       const calls = JSON.parse(document.documentElement.dataset.auditCalls);
-      const last = calls.filter(call => call.action === 'strings').at(-1);
+      const last = calls.findLast(call => call.action === 'strings' && typeof call.payload.text === 'string');
       return last?.payload.text === value && document.querySelector('.string-list')?.getAttribute('aria-busy') === 'false' && document.querySelectorAll('.string-list .string-row').length === count;
     }, { value, count });
   };

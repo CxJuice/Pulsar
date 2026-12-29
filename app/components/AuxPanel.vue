@@ -8,7 +8,7 @@ import { displayDate, stageLabels } from '~/utils/text'
 import { suggestionBadge } from '~/utils/suggestionMatch'
 import { toEditorText, toParaTranzText, toTranslationRequestText } from '~/utils/translationText'
 import { replaceSourceTerms } from '~/utils/termHighlights'
-import { matchLocalUnresolvedTerms, readLocalUnresolvedTerms } from '~/utils/localUnresolvedTerms'
+import { isCommunityProject, matchLocalUnresolvedTerms, readLocalUnresolvedTerms } from '~/utils/localUnresolvedTerms'
 import { BatchTranslationRequests } from '~/utils/batchPrefill'
 import { BatchTranslationContextPool } from '~/utils/batchTranslationContext'
 import { TranslationContextCache } from '~/utils/translationContextCache'
@@ -25,6 +25,8 @@ const customizationBounds = ref<HTMLElement>()
 const suggestionLineByLine = ref(false)
 const suggestionLineByLineStorageKey = 'sckit-suggestion-line-by-line'
 const dictionarySelection = useState('cambridge-selected-word', () => '')
+const termExemptionPatterns = inject<Ref<RegExp[]>>('workspace-term-exemption-patterns')!
+const communityTerms = useState<LocalUnresolvedTerm[]>('sckit-community-unresolved-terms', () => [])
 const dictionaryTerm = ref(dictionarySelection.value), dictionaryError = ref('')
 const dictionaryQueried = ref(false), dictionaryBusy = ref(false)
 const dictionaryData = ref<CambridgeDictionaryData | null>(null)
@@ -335,12 +337,14 @@ async function sourceWithConfiguredTerms(source: string, translationEntry: Strin
   if (translationProvider.value !== 'llm' && useTermTranslations.value && translationEntry && props.editor.connected) {
     const terms = await props.editor.termsFor(translationEntry)
     if (!isCurrent()) return null
-    source = replaceSourceTerms(source, terms).text
+    source = replaceSourceTerms(source, terms, termExemptionPatterns.value).text
   }
   return source
 }
 function promptTerms(source: string, translationEntry: StringItem, terms: Term[]): NonNullable<TranslationSharedReference['terms']> {
-    const community = matchLocalUnresolvedTerms(source, readLocalUnresolvedTerms(translationEntry.project))
+    const local = !isCommunityProject(translationEntry.project) ? []
+      : translationEntry.project === props.editor.project.id ? communityTerms.value : readLocalUnresolvedTerms(translationEntry.project)
+    const community = matchLocalUnresolvedTerms(source, local)
     const communityBySource = new Map(community.map(entry => [entry.source.trim().toLocaleLowerCase(), entry]))
     const communityNote = (entry: LocalUnresolvedTerm) => entry.sourceType === '归档'
       ? `CitizenWiki 译名归档（${entry.category}）：${entry.candidates[0] || '暂无译名'}。这是已确认的可用译名。`
@@ -621,7 +625,7 @@ onDeactivated(() => {
   cancelPrefillTranslation()
   translationBusy.value = false
   window.scKit?.translatorView({ visible: false, bounds: null })
-  window.scKit?.auxCustomizationOverlay({ visible: false, bounds: null, items: [], theme: {} })
+  window.scKit?.auxCustomizationOverlay?.({ visible: false, bounds: null, items: [], theme: {} })
   dictionaryObserver?.disconnect()
 })
 onActivated(() => { observeBlockingModals(); nextTick(scheduleDictionaryBounds) })
@@ -646,7 +650,7 @@ onBeforeUnmount(() => {
   cancelPrefillTranslation()
   dictionaryRequest++
   window.scKit?.translatorView({ visible: false, bounds: null })
-  window.scKit?.auxCustomizationOverlay({ visible: false, bounds: null, items: [], theme: {} })
+  window.scKit?.auxCustomizationOverlay?.({ visible: false, bounds: null, items: [], theme: {} })
 })
 const historyComparisonCache = new WeakMap<HistoryEntry, { breaks: boolean; result: HistoryComparison | null }>()
 function historyComparison(entry: HistoryEntry) {

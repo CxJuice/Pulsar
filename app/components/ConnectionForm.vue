@@ -2,7 +2,8 @@
 import { ExternalLink, KeyRound, ArrowRight, ChevronDown } from 'lucide-vue-next'
 import type { SessionStatus } from '~/types/editor'
 const props = withDefaults(defineProps<{ desktop: boolean; disabled?: boolean }>(), { disabled: false })
-const emit = defineEmits<{ connected: [session: SessionStatus]; pending: [value: boolean] }>()
+const emit = defineEmits<{ connected: [session: SessionStatus, warning?: string]; pending: [value: boolean] }>()
+const navigation = inject<import('~/composables/useWorkspaceNavigation').WorkspaceNavigation>('workspace-navigation')!
 const methodInFlight = ref<'token' | 'login'>('login')
 const token = ref(''), remember = ref(false), busy = ref(false), error = ref(''), showWebFallback = ref(false)
 const tokenId = useId(), tokenInput = ref<HTMLInputElement>()
@@ -14,11 +15,12 @@ async function connect(method: 'token' | 'login') {
   methodInFlight.value = method; error.value = ''; setBusy(true)
   try {
     if (!window.scKit) throw new Error('请使用桌面应用登录 ParaTranz')
+    await navigation.prepareSessionChange()
     const result = method === 'token'
       ? await window.scKit.connect(token.value.trim(), remember.value, 0)
       : await window.scKit.login(0)
     if (!result.ok || !result.data?.authenticated) throw new Error(result.message || '登录未完成，请重试')
-    token.value = ''; setBusy(false); emit('connected', result.data)
+    token.value = ''; setBusy(false); emit('connected', result.data, result.message)
   } catch (reason) { error.value = (reason as Error).message }
   finally { setBusy(false) }
 }

@@ -7,17 +7,18 @@ export function useWorkspaceNavigation(e: UnwrapNestedRefs<ReturnType<typeof use
   const route = useRoute()
   const startupCanOpenProject = route.path === '/' || route.path === '/projects'
   const projectChosen = ref(false), collapsed = ref(false)
-  const projects = ref<ProjectSummary[]>([]), browse = ref<ProjectInfo>({ ...e.project }), files = ref<FileInfo[]>([])
+  const initialProject = { ...e.project }
+  const projects = ref<ProjectSummary[]>([]), browse = ref<ProjectInfo>({ ...initialProject }), files = ref<FileInfo[]>([])
   const catalogBusy = ref(false), catalogReady = ref(false), busy = ref(false), saving = ref(false)
   const loadingLabel = ref('')
   const catalogError = ref(''), error = ref(''), notice = ref('')
   const projectSearch = ref(''), fileSearch = ref(''), expandedFolders = ref<string[]>([''])
-  const showConnection = ref(false)
+  const showConnection = ref(false), changingSettings = ref(false)
   const showGuide = ref(false), guideReady = ref(false), loginBusy = ref(false)
   let guideCompleted = false, startupChecked = false, startupProjectDecisionMade = false
   let catalogSequence = 0
   const cache = new Map<number, { project: ProjectInfo; files: FileInfo[]; search: string; folders: string[] }>()
-  const blocked = computed(() => loginBusy.value || busy.value || saving.value || e.initializing || e.listBusy || e.reloadBusy)
+  const blocked = computed(() => loginBusy.value || changingSettings.value || busy.value || saving.value || e.initializing || e.listBusy || e.reloadBusy)
   const filteredProjects = computed(() => projects.value.filter(p => `${p.name} ${p.id}`.toLocaleLowerCase().includes(projectSearch.value.toLocaleLowerCase())))
   const fileGroups = computed(() => {
     const groups = new Map<string, FileInfo[]>([['', []]])
@@ -47,10 +48,14 @@ export function useWorkspaceNavigation(e: UnwrapNestedRefs<ReturnType<typeof use
     browse.value = saved.project; files.value = saved.files; fileSearch.value = saved.search; expandedFolders.value = [...saved.folders]; projectChosen.value = true
     return true
   }
-  async function run(action: () => Promise<void>, label = '') {
+  async function prepareSessionChange() {
+    await e.waitForSubmissions()
+    await flushSurfaces()
+  }
+  async function run(action: () => Promise<void>, label = '', prepare = flushSurfaces) {
     if (blocked.value) return
     busy.value = true; loadingLabel.value = label; error.value = ''
-    try { await flushSurfaces(); await action() }
+    try { await prepare(); await action() }
     catch (reason) { error.value = (reason as Error).message }
     finally { busy.value = false; loadingLabel.value = '' }
   }
@@ -71,7 +76,7 @@ export function useWorkspaceNavigation(e: UnwrapNestedRefs<ReturnType<typeof use
     catalogBusy.value = true; catalogError.value = ''
     try {
       const loaded = session && account.authenticated ? await e.api<ProjectSummary[]>('projects') : []
-      if (request !== catalogSequence || session !== e.connected || account !== e.sessionInfo) return
+      if (request !== catalogSequence || session !== e.connected || account.user?.id !== e.sessionInfo.user?.id) return
       projects.value = loaded
       if (e.workspaceReady && !projects.value.some(p => p.id === e.project.id)) projects.value.unshift({ id: e.project.id, name: e.project.name })
       catalogReady.value = true
@@ -96,6 +101,38 @@ export function useWorkspaceNavigation(e: UnwrapNestedRefs<ReturnType<typeof use
       }
       if (refresh || !projectChosen.value || browse.value.id !== id) await fetchProject(id)
     }, '正在加载项目…')
+  }
+  // Both the overview and the dedicated sections edit these same records.
+  // A partial response must not replace counters, permissions or language settings.
+  async function updateProject(name: string, desc: string, expected: { name: string; desc: string }) {
+    const projectId = browse.value.id
+    name = name.trim()
+    const saved = await e.api<ProjectInfo>('updateProject', {
+      projectId, name, desc, expectedName: expected.name, expectedDesc: expected.desc,
+    })
+    if (browse.value.id !== projectId || saved?.id !== projectId || saved.name !== name || (saved.desc ?? '') !== desc) {
+      throw new Error('未能确认保存的项目资料，请刷新后核对。')
+    }
+    browse.value = { ...browse.value, name, desc }
+    projects.value = projects.value.map(entry => entry.id === projectId ? { ...entry, name } : entry)
+    if (e.project.id === projectId) e.project = { ...e.project, name, desc }
+    remember()
+  }
+  async function renameFile(file: FileInfo, name: string) {
+    const projectId = browse.value.id
+    if (file.project !== projectId) throw new Error('文件不属于当前项目，请刷新后核对。')
+    name = name.trim()
+    const saved = await e.api<FileInfo>('renameFile', { projectId, fileId: file.id, name, expectedName: file.name })
+    if (browse.value.id !== projectId || saved?.project !== projectId || saved.id !== file.id || saved.name !== name) {
+      throw new Error('未能确认保存的文件路径，请刷新后核对。')
+    }
+    const renamed = (entry: FileInfo) => entry.id === file.id ? { ...entry, name } : entry
+    files.value = files.value.map(renamed)
+    if (e.project.id === projectId) {
+      e.files = e.files.map(renamed)
+      if (e.fileId === file.id) e.file = renamed(e.file)
+    }
+    remember()
   }
   async function chooseFile(file: FileInfo) {
     await run(async () => {
@@ -163,19 +200,30 @@ export function useWorkspaceNavigation(e: UnwrapNestedRefs<ReturnType<typeof use
     await run(async () => {
       const result = await window.scKit?.disconnect()
       if (!result?.ok) throw new Error(result?.message || '断开失败')
-      await e.resetWorkspace(); reset(); showGuide.value = true; await navigateTo('/'); await loadCatalog()
-    })
+      e.resetWorkspace(); reset(); e.error = result.message || ''; showGuide.value = true; await navigateTo('/'); await loadCatalog()
+    }, '正在断开连接…', prepareSessionChange)
   }
-  async function connected(_projectId: number, _fileId: number, session: typeof e.sessionInfo) {
-    showConnection.value = false
-    await run(async () => { await e.restoreSession(session); reset(); finishGuide(); await navigateTo('/'); await loadCatalog() })
+  async function connected(_projectId: number, _fileId: number, session: typeof e.sessionInfo, warning = '') {
+    // The bridge already switched accounts. Never flush the old editor through the new credentials.
+    showConnection.value = false; busy.value = true
+    try {
+      reset(); await e.restoreSession(session); e.error = warning; finishGuide(); await navigateTo('/'); await loadCatalog()
+    } catch (reason) { error.value = (reason as Error).message }
+    finally { busy.value = false }
   }
   function reset() {
     ++catalogSequence; catalogBusy.value = false; catalogError.value = ''
-    cache.clear(); projectChosen.value = false; projects.value = []; files.value = []; catalogReady.value = false; expandedFolders.value = ['']; fileSearch.value = ''; error.value = ''; notice.value = ''
+    cache.clear(); projectChosen.value = false; browse.value = { ...initialProject }; projects.value = []; files.value = []; catalogReady.value = false
+    projectSearch.value = ''; expandedFolders.value = ['']; fileSearch.value = ''; error.value = ''; notice.value = ''
   }
   watch(() => e.initializing, value => { if (!value && !projects.value.length) loadCatalog() })
-  watch(() => e.connected, () => { reset(); loadCatalog() })
+  watch([() => e.connected, () => e.sessionInfo.user?.id, () => e.sessionInfo.connectionEpoch], ([connected, user], [previous, oldUser]) => {
+    if (connected !== previous || user !== oldUser) { reset(); void loadCatalog(); return }
+    if (!catalogBusy.value) return
+    // A proxy restart invalidates the in-flight request, even for the same account.
+    ++catalogSequence; catalogBusy.value = false
+    void loadCatalog()
+  })
   watch(() => e.files, value => {
     if (projectChosen.value && browse.value.id === e.project.id) files.value = value
   })
@@ -206,8 +254,8 @@ export function useWorkspaceNavigation(e: UnwrapNestedRefs<ReturnType<typeof use
     loadCatalog()
   })
   return { projectChosen, collapsed, projects, browse, files, catalogBusy, busy, saving, loadingLabel, catalogError, error, notice,
-    projectSearch, fileSearch, expandedFolders, showConnection, showGuide, guideReady, loginBusy, blocked, filteredProjects, fileGroups,
-    folderOpen, toggleFolder, expandFolders, collapseFolders, goHome, goSettings, openProjectSection, openGuide, finishGuide, loadCatalog, inspectProject, chooseFile, continueEditing, openString, goBack, openOccurrences, alignEditor, connected, disconnect }
+    projectSearch, fileSearch, expandedFolders, showConnection, showGuide, guideReady, loginBusy, changingSettings, blocked, filteredProjects, fileGroups,
+    folderOpen, toggleFolder, expandFolders, collapseFolders, goHome, goSettings, openProjectSection, openGuide, finishGuide, loadCatalog, inspectProject, updateProject, renameFile, chooseFile, continueEditing, openString, goBack, openOccurrences, alignEditor, prepareSessionChange, connected, disconnect }
 }
 
 export type WorkspaceNavigation = UnwrapNestedRefs<ReturnType<typeof useWorkspaceNavigation>>

@@ -44,7 +44,15 @@ def release_information(repository: str, tag: str) -> dict:
     return json.loads(gh('api', f'repos/{repository}/releases/{identifier}'))
 
 
-def collect_assets(version: str, commit: str, app_version: str | None = None) -> list[Path]:
+def changelog_entry(version: str) -> str:
+    changelog = (ROOT / 'CHANGELOG.md').read_text(encoding='utf-8')
+    section = re.search(rf'(?ms)^## {re.escape(version)}[ \t]*\n(.*?)(?=^## |\Z)', changelog)
+    if not section or not section.group(1).strip():
+        raise RuntimeError(f'CHANGELOG.md has no entry for {version}')
+    return section.group(1).strip()
+
+
+def collect_assets(version: str, commit: str, app_version: str | None = None, source_version: str | None = None) -> list[Path]:
     manifests = sorted(ASSETS.glob('Pulsar-*-build.json'))
     combinations = set()
     names = set()
@@ -57,6 +65,8 @@ def collect_assets(version: str, commit: str, app_version: str | None = None) ->
         manifest_release_version = data.get('releaseVersion', data['version'])
         expected_app_version = app_version or version
         if (manifest_release_version != version or data['version'] != expected_app_version
+                or data.get('appVersion', expected_app_version) != expected_app_version
+                or (source_version and data.get('sourceVersion', source_version) != source_version)
                 or normalized_app_version(expected_app_version) != version or data['commit'] != commit):
             raise RuntimeError(f'Build source mismatch: {manifest.name}')
         if len(data['packages']) != COMBINATIONS[combination]:
@@ -143,19 +153,16 @@ def main() -> None:
     version = tag.removeprefix('v')
     commit = os.environ['GITHUB_SHA']
     repository = os.environ['GH_REPO']
-    assets = collect_assets(version, commit, app_version)
+    changes = changelog_entry(base_version)
+    assets = collect_assets(version, commit, app_version, base_version)
     hashes = {path.name: 'sha256:' + digest(path) for path in assets}
     prerelease = '-' in version.split('+', 1)[0]
     title = f'Pulsar {tag.removeprefix("v")}'
     notes = ROOT / 'release-notes.md'
     run_url = f'https://github.com/{repository}/actions/runs/{os.environ["GITHUB_RUN_ID"]}'
-    changelog = (ROOT / 'CHANGELOG.md').read_text(encoding='utf-8')
-    section = re.search(rf'(?ms)^## {re.escape(base_version)}\s*\n(.*?)(?=^## |\Z)', changelog)
-    if not section:
-        raise RuntimeError(f'CHANGELOG.md has no entry for {base_version}')
     notes.write_text(
         f'手动触发 Actions 构建发布，源码提交：`{commit}`。\n\n'
-        f'{section.group(1).strip()}\n\n'
+        f'{changes}\n\n'
         f'[构建记录]({run_url})\n\n'
         '- Windows：x64（安装 EXE、便携 EXE、ZIP）\n'
         '- macOS：Universal，包含 Intel x64 和 Apple Silicon ARM64（DMG、ZIP）\n\n'
@@ -187,6 +194,8 @@ def main() -> None:
             print(f'Release already published: {release["html_url"]}')
             return
     else:
+        if 'release not found' not in existing.stderr.lower():
+            raise RuntimeError(existing.stderr.strip() or 'Could not verify existing GitHub release')
         gh('release', 'create', tag, '--target', commit, '--draft', '--title', title, '--notes-file', str(notes))
     gh('release', 'upload', tag, *(str(path) for path in assets), '--clobber')
     # Check uploaded files before publishing the draft or marking it as latest.

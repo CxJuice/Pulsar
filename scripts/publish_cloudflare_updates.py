@@ -1,5 +1,6 @@
 """Mirror a complete verified desktop release to R2 and publish update feeds."""
 from pathlib import Path
+import argparse
 import hashlib
 import json
 import mimetypes
@@ -32,18 +33,18 @@ def upload(path: Path, key: str, cache_control: str) -> None:
     print(f'Uploaded {key} ({path.stat().st_size} bytes)')
 
 
-def main() -> None:
+def main(*, activate: bool = False) -> None:
     for name in ('CLOUDFLARE_API_TOKEN', 'CLOUDFLARE_ACCOUNT_ID', 'SCKIT_UPDATE_URL', 'GITHUB_SHA', 'GITHUB_REF', 'GITHUB_RUN_NUMBER', 'GH_TOKEN', 'GH_REPO'):
         if not os.environ.get(name):
             raise SystemExit(f'{name} must be configured before publishing to Cloudflare R2')
     update_url = urlsplit(os.environ['SCKIT_UPDATE_URL'])
-    if (update_url.scheme != 'https' or update_url.hostname != 'pulsar.42kit.com'
+    if (update_url.scheme != 'https' or update_url.netloc.lower() not in ('pulsar.42kit.com', 'pulsar.42kit.com:443')
             or update_url.path not in ('', '/') or update_url.username or update_url.password
             or update_url.query or update_url.fragment):
         raise RuntimeError('SCKIT_UPDATE_URL must be the HTTPS origin https://pulsar.42kit.com')
 
     sys.path.insert(0, str(ROOT))
-    from scripts.publish_release import collect_assets, release_information, release_tag, release_tag_for_manifest
+    from scripts.publish_release import changelog_entry, collect_assets, release_information, release_tag, release_tag_for_manifest
 
     manifests = sorted(ASSETS.glob('Pulsar-*-build.json'))
     if len(manifests) != len(PLATFORMS):
@@ -56,23 +57,29 @@ def main() -> None:
     tag = release_tag_for_manifest(release_version)
     app_version = first['version']
     commit = os.environ['GITHUB_SHA']
-    assets = collect_assets(release_version, commit, app_version)
+    changelog_entry(source_version)
+    assets = collect_assets(release_version, commit, app_version, source_version)
+    hashes = {path.name: digest(path) for path in assets}
 
     existing = subprocess.run(
         ['gh', 'release', 'view', tag, '--json', 'isDraft,targetCommitish'],
         cwd=ROOT, text=True, capture_output=True,
     )
     if existing.returncode:
+        if activate:
+            raise RuntimeError('Cannot activate update feeds without a published GitHub release')
         if 'release not found' not in existing.stderr.lower():
             raise RuntimeError(existing.stderr.strip() or 'Could not verify whether the GitHub release already exists')
     else:
         release_state = json.loads(existing.stdout)
         if release_state['isDraft']:
+            if activate:
+                raise RuntimeError('Cannot activate update feeds from a draft GitHub release')
             if release_state['targetCommitish'] != commit:
                 raise RuntimeError('Existing draft release targets a different source commit')
         else:
             remote = release_information(os.environ['GH_REPO'], tag)
-            expected = {path.name: 'sha256:' + digest(path) for path in assets}
+            expected = {name: 'sha256:' + value for name, value in hashes.items()}
             actual = {item['name']: item.get('digest') for item in remote['assets']}
             if actual != expected:
                 raise RuntimeError('Published GitHub release already exists with different assets')
@@ -89,58 +96,74 @@ def main() -> None:
         'appVersion': app_version,
         'commit': commit,
         'assets': [
-            {'name': path.name, 'bytes': path.stat().st_size, 'sha256': digest(path), 'url': f'{base_url}/{archive_key}/{path.name}'}
+            {'name': path.name, 'bytes': path.stat().st_size, 'sha256': hashes[path.name], 'url': f'{base_url}/{archive_key}/{path.name}'}
             for path in assets
         ],
         'updates': {},
     }
 
-    # Archive every release asset before publishing any mutable latest.yml feed.
-    for path in assets:
-        upload(path, f'{archive_key}/{path.name}', 'public, max-age=31536000, immutable')
-
+    # Validate the complete plan before making the first external write.
+    immutable = [(path, f'{archive_key}/{path.name}') for path in assets]
     feed_metadata: list[tuple[Path, str]] = []
     for data in manifest_data:
         platform, arch = data['platform'], data['arch']
         feed_prefix = f'{platform}/{arch}'
         target_name = data.get('updateTarget')
         if not target_name:
-            # Legacy validation-only builds do not contain updater metadata.
-            continue
+            raise RuntimeError(f'Missing updater target for {feed_prefix}')
         target = ASSETS / target_name
         if not target.is_file():
             raise RuntimeError(f'Missing updater target: {target_name}')
-        upload(target, f'{feed_prefix}/{target_name}', 'public, max-age=31536000, immutable')
+        immutable.append((target, f'{feed_prefix}/{target_name}'))
         manual_download = None
         if platform == 'mac':
             dmg = target.with_suffix('.dmg')
-            if not dmg.is_file():
+            if not dmg.is_file() or dmg.name not in hashes:
                 raise RuntimeError(f'Missing macOS manual-download DMG: {dmg.name}')
-            upload(dmg, f'{feed_prefix}/{dmg.name}', 'public, max-age=31536000, immutable')
+            immutable.append((dmg, f'{feed_prefix}/{dmg.name}'))
             manual_download = f'{base_url}/{feed_prefix}/{dmg.name}'
+        expected_metadata = {
+            'win': 'latest.yml', 'mac': 'latest-mac.yml',
+            'linux': 'latest-linux.yml' if arch == 'x64' else f'latest-linux-{arch}.yml',
+        }[platform]
         metadata_names = []
         for item in data.get('updateFiles', []):
             path = ASSETS / item['name']
             if item['role'] == 'metadata':
                 feed_metadata.append((path, f'{feed_prefix}/{path.name}'))
+                metadata_names.append(path.name)
+            elif item['role'] == 'blockmap' and path.name.endswith('.blockmap'):
+                immutable.append((path, f'{feed_prefix}/{path.name}'))
             else:
-                upload(path, f'{feed_prefix}/{path.name}', 'public, max-age=31536000, immutable')
-            metadata_names.append(path.name)
+                raise RuntimeError(f'Unexpected updater asset: {path.name}')
+        if metadata_names != [expected_metadata]:
+            raise RuntimeError(f'Expected exactly one {expected_metadata} for {feed_prefix}')
         release_index['updates'][feed_prefix] = {
             'target': f'{base_url}/{feed_prefix}/{target_name}',
             'metadata': [f'{base_url}/{feed_prefix}/{name}' for name in metadata_names if name.endswith('.yml')],
             **({'manualDownload': manual_download} if manual_download else {}),
         }
 
-    for path, key in feed_metadata:
-        upload(path, key, 'public, max-age=60, must-revalidate')
-
     index_path = ROOT / 'release' / 'r2-release.json'
+    index = json.dumps(release_index, indent=2, ensure_ascii=False) + '\n'
+    if activate:
+        # Only switch the updater after the archive and verified GitHub release
+        # both exist for this exact set of packages, in the same workflow job.
+        if not index_path.is_file() or index_path.read_text(encoding='utf-8') != index:
+            raise RuntimeError('Staged release does not match the requested update feeds')
+        for path, key in feed_metadata:
+            upload(path, key, 'public, max-age=60, must-revalidate')
+        return
+
+    for path, key in immutable:
+        upload(path, key, 'public, max-age=31536000, immutable')
     index_path.parent.mkdir(parents=True, exist_ok=True)
-    index_path.write_text(json.dumps(release_index, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
+    index_path.write_text(index, encoding='utf-8')
     upload(index_path, f'{archive_key}/release.json', 'public, max-age=60, must-revalidate')
-    print(f'R2 release archive published: {base_url}/{archive_key}/release.json')
+    print(f'R2 release archive staged: {base_url}/{archive_key}/release.json')
 
 
 if __name__ == '__main__':
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--activate', action='store_true', help='Publish latest feeds after GitHub release verification')
+    main(activate=parser.parse_args().activate)

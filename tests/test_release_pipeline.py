@@ -4,13 +4,14 @@ import hashlib
 import json
 import os
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from scripts import ci_artifacts, prepare_build_version, publish_release
+from scripts import ci_artifacts, prepare_build_version, publish_cloudflare_updates, publish_release
 
 
 class ReleasePipelineTests(unittest.TestCase):
@@ -68,6 +69,105 @@ class ReleasePipelineTests(unittest.TestCase):
             prepare_build_version.main()
         package = json.loads((self.root / 'package.json').read_text(encoding='utf-8'))
         self.assertEqual(package['version'], '0.1.1')
+
+    def prepare_update_artifacts(self):
+        assets = self.root / 'release-assets'
+        assets.mkdir()
+        self.enterContext(patch.object(publish_release, 'ROOT', self.root))
+        self.enterContext(patch.object(publish_release, 'ASSETS', assets))
+        self.enterContext(patch.object(publish_cloudflare_updates, 'ROOT', self.root))
+        self.enterContext(patch.object(publish_cloudflare_updates, 'ASSETS', assets))
+        self.enterContext(patch.dict(os.environ, {
+            **self.environment, 'SCKIT_UPDATE_URL': 'https://pulsar.42kit.com', 'GITHUB_SHA': 'test-commit',
+            'GH_TOKEN': 'test', 'GH_REPO': 'owner/repo', 'CLOUDFLARE_API_TOKEN': 'test', 'CLOUDFLARE_ACCOUNT_ID': 'test',
+        }, clear=True))
+        (self.root / 'CHANGELOG.md').write_text('## 0.1.1\n\n- 更新内容\n', encoding='utf-8')
+
+        def asset(name):
+            content = name.encode()
+            (assets / name).write_bytes(content)
+            return {'name': name, 'bytes': len(content), 'sha256': hashlib.sha256(content).hexdigest()}
+
+        builds = [
+            ('win', 'x64', 'latest.yml', ['-Setup-x64.exe', '-Portable-x64.exe', '.zip']),
+            ('mac', 'universal', 'latest-mac.yml', ['.zip', '.dmg']),
+            ('linux', 'x64', 'latest-linux.yml', ['.AppImage', '.deb', '.rpm', '.tar.gz']),
+            ('linux', 'arm64', 'latest-linux-arm64.yml', ['.AppImage', '.deb', '.rpm', '.tar.gz']),
+        ]
+        for platform, arch, feed, suffixes in builds:
+            base = f'Pulsar-0.1.2-build.42-{platform}-{arch}'
+            packages = [asset(base + suffix) for suffix in suffixes]
+            for package in packages:
+                (assets / (package['name'] + '.sha256')).write_text(
+                    f'{package["sha256"]}  {package["name"]}\n', encoding='ascii')
+            data = {
+                'platform': platform, 'arch': arch, 'commit': 'test-commit', 'version': '0.1.2-build.42',
+                'sourceVersion': '0.1.1', 'releaseVersion': '0.1.2+build.42', 'packages': packages,
+                'updateTarget': packages[0]['name'], 'updateFiles': [{**asset(feed), 'role': 'metadata'}],
+            }
+            (assets / f'{base}-build.json').write_text(json.dumps(data), encoding='utf-8')
+        cli = self.enterContext(patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess(
+            ['gh'], 1, '', 'release not found')))
+        github = self.enterContext(patch.object(publish_release, 'release_information', return_value={
+            'assets': [{'name': path.name, 'digest': 'sha256:' + publish_release.digest(path)} for path in assets.iterdir()],
+        }))
+        uploaded = self.enterContext(patch.object(publish_cloudflare_updates, 'upload'))
+        return cli, github, uploaded
+
+    def test_unexpected_update_port_is_rejected_before_release_checks(self):
+        cli, _, uploaded = self.prepare_update_artifacts()
+        os.environ['SCKIT_UPDATE_URL'] = 'https://pulsar.42kit.com:9443'
+        with self.assertRaisesRegex(RuntimeError, 'SCKIT_UPDATE_URL'):
+            publish_cloudflare_updates.main()
+        cli.assert_not_called()
+        uploaded.assert_not_called()
+
+    def test_missing_or_empty_changelog_aborts_before_any_upload(self):
+        cli, _, uploaded = self.prepare_update_artifacts()
+        for notes in ['## 0.1.0\n- old', '## 0.1.1\n\n## 0.1.0\n- old']:
+            (self.root / 'CHANGELOG.md').write_text(notes, encoding='utf-8')
+            for publish in [publish_cloudflare_updates.main, publish_release.main]:
+                with self.assertRaisesRegex(RuntimeError, 'CHANGELOG.md'):
+                    publish()
+        cli.assert_not_called()
+        uploaded.assert_not_called()
+
+    def test_archive_staging_never_changes_live_feeds(self):
+        cli, _, uploaded = self.prepare_update_artifacts()
+        publish_cloudflare_updates.main()
+        staged = [call.args[1] for call in uploaded.call_args_list]
+        self.assertIn('releases/v0.1.2+build.42/release.json', staged)
+        self.assertFalse(any(key.endswith('.yml') and not key.startswith('releases/') for key in staged))
+        uploaded.reset_mock()
+        with self.assertRaisesRegex(RuntimeError, 'published GitHub release'):
+            publish_cloudflare_updates.main(activate=True)
+        cli.return_value = subprocess.CompletedProcess(['gh'], 0, '{"isDraft":true}', '')
+        with self.assertRaisesRegex(RuntimeError, 'draft GitHub release'):
+            publish_cloudflare_updates.main(activate=True)
+        cli.return_value = subprocess.CompletedProcess(['gh'], 0, '{"isDraft":false}', '')
+        with patch.object(publish_release, 'release_information', return_value={'assets': []}):
+            with self.assertRaisesRegex(RuntimeError, 'different assets'):
+                publish_cloudflare_updates.main(activate=True)
+        uploaded.assert_not_called()
+        publish_cloudflare_updates.main(activate=True)
+        self.assertCountEqual([call.args[1] for call in uploaded.call_args_list], [
+            'win/x64/latest.yml', 'mac/universal/latest-mac.yml', 'linux/x64/latest-linux.yml',
+            'linux/arm64/latest-linux-arm64.yml',
+        ])
+
+    def test_update_metadata_requires_a_verified_matching_stage(self):
+        cli, _, uploaded = self.prepare_update_artifacts()
+        cli.return_value = subprocess.CompletedProcess(['gh'], 0, '{"isDraft":false}', '')
+        with self.assertRaisesRegex(RuntimeError, 'Staged release'):
+            publish_cloudflare_updates.main(activate=True)
+        manifest = next((self.root / 'release-assets').glob('*win-x64-build.json'))
+        data = json.loads(manifest.read_text(encoding='utf-8'))
+        data['updateFiles'][0]['role'] = 'blockmap'
+        manifest.write_text(json.dumps(data), encoding='utf-8')
+        cli.return_value = subprocess.CompletedProcess(['gh'], 1, '', 'release not found')
+        with self.assertRaisesRegex(RuntimeError, 'Unexpected updater asset'):
+            publish_cloudflare_updates.main()
+        uploaded.assert_not_called()
 
     def test_linux_elf_architecture_is_detected(self):
         executable = self.root / 'service'

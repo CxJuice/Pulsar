@@ -2,7 +2,7 @@
 import { Search, RefreshCw, FolderOpen, FolderClosed, ChevronsDown, ChevronsUp, FileText, ChevronRight, Pencil, ExternalLink, ArrowRight, Check } from 'lucide-vue-next'
 import type { UnwrapNestedRefs } from 'vue'
 import type { useEditor } from '~/composables/useEditor'
-import type { FileInfo, ProjectInfo } from '~/types/editor'
+import type { FileInfo } from '~/types/editor'
 import { fileCompletionPercent } from '~/utils/fileSort'
 const props = defineProps<{ editor: UnwrapNestedRefs<ReturnType<typeof useEditor>> }>()
 const emit = defineEmits<{ close: []; connect: []; pending: [value: boolean] }>()
@@ -22,48 +22,49 @@ const { projectChosen, projects, browse, files, busy, error, notice, fileSearch,
 const saving = ref(false)
 const { folderOpen, toggleFolder, expandFolders, collapseFolders, chooseFile } = navigation
 function inspectProject(id: number) { return navigation.inspectProject(id, true) }
-const editProject = ref(false), editFile = ref<FileInfo | null>(null), name = ref(''), description = ref('')
+const editProject = ref<{ name: string; desc: string } | null>(null)
+const editFile = ref<FileInfo | null>(null), name = ref(''), description = ref('')
 const canManage = computed(() => props.editor.connected && props.editor.sessionInfo.authenticated && (projects.value.find(entry => entry.id === browse.value.id)?.permission || 0) >= 3)
+const canImportDrafts = computed(() => projectChosen.value && browse.value.id === props.editor.project.id && props.editor.legacyDraftCount > 0)
 const folderCount = computed(() => fileGroups.value.filter(([folder]) => folder !== '').length)
 const allFoldersExpanded = computed(() => fileGroups.value.filter(([folder]) => folder !== '').every(([folder]) => folderOpen(folder)))
 const anyFolderExpanded = computed(() => fileGroups.value.some(([folder]) => folder !== '' && folderOpen(folder)))
 const totals = computed(() => files.value.reduce((sum, file) => ({ total: sum.total + file.total, translated: sum.translated + file.translated }), { total: 0, translated: 0 }))
 function progress(file: FileInfo) { return fileCompletionPercent(file) }
 function baseName(path: string) { return path.slice(path.lastIndexOf('/') + 1) }
-function beginProjectEdit() { editFile.value = null; editProject.value = true; name.value = browse.value.name; description.value = browse.value.desc || ''; error.value = ''; notice.value = '' }
-function beginFileEdit(file: FileInfo) { editProject.value = false; editFile.value = file; name.value = file.name; error.value = ''; notice.value = '' }
-function cancelEdit() { if (!saving.value) { editProject.value = false; editFile.value = null } }
+function beginProjectEdit() {
+  editFile.value = null
+  name.value = browse.value.name; description.value = browse.value.desc || ''
+  editProject.value = { name: name.value, desc: description.value }
+  error.value = ''; notice.value = ''
+}
+function beginFileEdit(file: FileInfo) { editProject.value = null; editFile.value = file; name.value = file.name; error.value = ''; notice.value = '' }
+function cancelEdit() { if (!saving.value) { editProject.value = null; editFile.value = null } }
 async function saveDetails() {
-  if (saving.value || !name.value.trim() || !canManage.value) return
+  if (saving.value || busy.value || !name.value.trim() || !canManage.value || (!editProject.value && !editFile.value)) return
   saving.value = true; error.value = ''; notice.value = ''
   try {
-    const e = props.editor, projectId = browse.value.id
     if (editFile.value) {
-      const file = editFile.value
-      const saved = await e.api<FileInfo>('renameFile', { projectId, fileId: file.id, name: name.value, expectedName: file.name })
-      files.value = files.value.map(entry => entry.id === saved.id ? saved : entry)
-      if (e.project.id === projectId) { e.files = e.files.map(entry => entry.id === saved.id ? saved : entry); if (e.fileId === saved.id) e.file = saved }
-    } else {
-      const saved = await e.api<ProjectInfo>('updateProject', { projectId, name: name.value, desc: description.value, expectedName: browse.value.name, expectedDesc: browse.value.desc || '' })
-      browse.value = saved; projects.value = projects.value.map(entry => entry.id === projectId ? { ...entry, name: saved.name } : entry)
-      if (e.project.id === projectId) e.project = saved
+      await navigation.renameFile(editFile.value, name.value)
+    } else if (editProject.value) {
+      await navigation.updateProject(name.value, description.value, editProject.value)
     }
     notice.value = '修改已保存至 ParaTranz'
-    editProject.value = false; editFile.value = null
+    editProject.value = null; editFile.value = null
   } catch (reason) { error.value = (reason as Error).message }
   finally { saving.value = false }
 }
 function external(kind: 'project' | 'file', file?: FileInfo) { window.scKit?.openExternal(`https://paratranz.cn/projects/${browse.value.id}/${kind === 'file' ? `strings?file=${file!.id}` : ''}`) }
-watch(saving, value => emit('pending', value), { immediate: true })
+watch(saving, value => emit('pending', value), { flush: 'sync' })
 watch(() => browse.value.id, (_id, old) => { if (active) { rememberScroll(old); restoreScroll() } cancelEdit(); notice.value = '' })
 async function openTextEditor() {
   if (saving.value || busy.value) return
   await navigation.chooseFile({ ...props.editor.aggregateFile, project: browse.value.id })
 }
 async function importLegacyDrafts() {
-  if (saving.value || busy.value) return
+  if (saving.value || busy.value || !canImportDrafts.value) return
   saving.value = true; error.value = ''; notice.value = ''
-  try { await props.editor.claimLegacyDrafts() }
+  try { await props.editor.claimLegacyDrafts(); notice.value = props.editor.notice }
   catch (reason) { error.value = '旧草稿导入失败：' + (reason as Error).message }
   finally { saving.value = false }
 }
@@ -76,7 +77,7 @@ async function importLegacyDrafts() {
         
         <div v-if="error" class="sidebar-message error" role="alert">{{ error }}</div><div v-if="notice" class="sidebar-message" role="status"><Check :size="14" />{{ notice }}</div>
         <div v-if="editor.error" class="sidebar-message error" role="alert">{{ editor.error }}</div>
-        <div v-if="editor.legacyDraftCount" class="sidebar-message" role="status">发现 {{ editor.legacyDraftCount }} 条没有账号归属的旧草稿。请确认它们属于 {{ editor.sessionInfo.user?.nickname || editor.sessionInfo.user?.username || '当前账号' }} 后导入。<button class="button compact" :disabled="saving || busy" @click="importLegacyDrafts">导入到当前账号</button></div>
+        <div v-if="canImportDrafts" class="sidebar-message" role="status">项目「{{ browse.name }}」中有 {{ editor.legacyDraftCount }} 条没有账号归属的旧草稿。请确认它们属于 {{ editor.sessionInfo.user?.nickname || editor.sessionInfo.user?.username || '当前账号' }} 后导入。<button class="button compact" :disabled="saving || busy" @click="importLegacyDrafts">导入到当前账号</button></div>
         <Transition name="panel" mode="out-in"><div v-if="!projectChosen" key="welcome" class="manager-welcome" :class="{ 'manager-welcome-loading': pageLoading }" :aria-hidden="pageLoading || undefined"><FolderOpen :size="48" :stroke-width="1.2" /><h2>选择一个项目</h2></div>
         
         <div v-else :key="browse.id" class="manager-project-content">

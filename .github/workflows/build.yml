@@ -70,7 +70,7 @@ jobs:
         run: npm run test:electron
       - name: Check MCP batch operations
         run: npm run test:mcp
-      - name: Check list request cancellation
+      - name: Check editor workflows and translation logic
         run: npm run test:logic
       - name: Check release authorization and artifact collection
         run: python -m unittest discover -s tests -p 'test_release_pipeline.py' -v
@@ -114,9 +114,11 @@ jobs:
       - name: Install Chromium for interaction regression
         if: matrix.platform == 'linux' && matrix.arch == 'x64'
         run: npx playwright install --with-deps chromium
-      - name: Test Linux browser workspace smoke with local fixture
+      - name: Test editor and aggregate workflows with local fixtures
         if: matrix.platform == 'linux' && matrix.arch == 'x64'
-        run: python -c "import scripts.ui_smoke as smoke; raise SystemExit(smoke.main([smoke.UI_CHECK]))"
+        run: |
+          python scripts/ui_smoke.py
+          python scripts/check_aggregate.py
       - name: Record build source
         run: node scripts/write-build-info.mjs
       - name: Package application
@@ -181,7 +183,7 @@ jobs:
         with:
           subject-path: 'release-assets/*'
           create-storage-record: false
-      - name: Mirror complete release and update feeds to Cloudflare R2
+      - name: Stage verified packages on Cloudflare R2
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
@@ -197,6 +199,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: python scripts/publish_release.py
+      - name: Activate update feeds after GitHub release verification
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          SCKIT_UPDATE_URL: https://pulsar.42kit.com
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: python scripts/publish_cloudflare_updates.py --activate
       - name: Remove published workflow artifacts
         continue-on-error: true
         env:

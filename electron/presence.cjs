@@ -6,19 +6,25 @@ const { SocksProxyAgent } = require('socks-proxy-agent');
 module.exports = function createPresence({ credentials, resolveProxy, publish, log }) {
   let socket, generation = 0, heartbeat, desired = { projectId: 0, stringId: null };
   let state = { projectId: 0, status: 'idle', editors: [], userId: null, sessionId: null, message: '' };
-  let pending = false, claiming = false;
+  let pending = false, claiming = null;
   const update = patch => { state = { ...state, ...patch }; publish(state); };
   function stop() {
-    ++generation; pending = false; claiming = false; clearInterval(heartbeat);
+    ++generation; pending = false; claiming = null; clearInterval(heartbeat);
     if (socket) { socket.emit('leave'); socket.disconnect(); socket.removeAllListeners(); socket = undefined; }
     update({ projectId: 0, status: 'idle', editors: [], userId: null, sessionId: null, message: '' });
   }
   function editors(value) {
     if (!Array.isArray(value)) return;
-    update({ editors: value.filter(e => e && Number.isSafeInteger(e.id) && Number.isSafeInteger(e.editing)
+    const next = value.filter(e => e && Number.isSafeInteger(e.id) && Number.isSafeInteger(e.editing)
       && typeof e.username === 'string' && typeof e.editorSessionId === 'string').slice(0, 5000)
       .map(e => ({ id: e.id, username: e.username, editing: e.editing, editStartedAt: e.editStartedAt,
-        editorSessionId: e.editorSessionId })) });
+        editorSessionId: e.editorSessionId }));
+    if (next.length === state.editors.length && next.every((editor, index) => {
+      const old = state.editors[index];
+      return editor.id === old.id && editor.editing === old.editing && editor.username === old.username &&
+        editor.editStartedAt === old.editStartedAt && editor.editorSessionId === old.editorSessionId;
+    })) return;
+    update({ editors: next });
     log(`Presence snapshot: project=${state.projectId} editors=${state.editors.length} currentOccupied=${state.editors.some(e => e.editing === desired.stringId && e.id !== state.userId)}`);
   }
   function claim() {
@@ -26,20 +32,23 @@ module.exports = function createPresence({ credentials, resolveProxy, publish, l
     const target = desired.stringId;
     const other = state.editors.find(e => e.editing === target && e.id !== state.userId);
     if (!target || other) { socket.emit('leave'); return; }
-    const connection = socket, revision = generation;
-    claiming = true;
+    const connection = socket;
+    // Socket.IO can reconnect the same object before its previous acknowledgement arrives.
+    const request = {};
+    claiming = request;
     socket.timeout(10000).emit('edit', target, (error, list) => {
-      if (revision !== generation || connection !== socket) return;
-      claiming = false;
+      if (claiming !== request || connection !== socket) return;
+      claiming = null;
       if (target !== desired.stringId) { claim(); return; }
       if (error) { update({ status: 'reconnecting', editors: [], message: '占用确认超时，正在重新连接…' }); connection.disconnect().connect(); }
-      else { editors(list); update({ status: 'connected', message: '' }); }
+      else { editors(list); }
     });
   }
   async function set(target) {
+    const unchanged = desired.projectId === target.projectId && desired.stringId === target.stringId;
     desired = target;
     if (!target.projectId) { stop(); return state; }
-    if (state.projectId === target.projectId && (socket || pending)) { claim(); return state; }
+    if (state.projectId === target.projectId && (socket || pending)) { if (!unchanged) claim(); return state; }
     stop(); desired = target; pending = true;
     const revision = generation;
     update({ projectId: target.projectId, status: 'connecting', message: '正在同步词条占用…' });
@@ -64,7 +73,7 @@ module.exports = function createPresence({ credentials, resolveProxy, publish, l
         editors(value);
         if (desired.stringId && !state.editors.some(e => e.editing === desired.stringId && (e.id !== state.userId || e.editorSessionId === current.id))) claim();
       });
-      current.on('disconnect', () => { if (current === socket) { claiming = false; update({ status: 'reconnecting', editors: [], sessionId: null, message: '占用连接已断开，正在重新连接…' }); } });
+      current.on('disconnect', () => { if (current === socket) { claiming = null; update({ status: 'reconnecting', editors: [], sessionId: null, message: '占用连接已断开，正在重新连接…' }); } });
       current.on('connect_error', error => {
         if (current !== socket) return;
         const denied = error?.data === 'notLogin' || !current.active;

@@ -69,8 +69,9 @@ export interface MemoryPage {
   results: MemoryEntry[]; page: number; pageSize: number
   rowCount: number | { value: number; relation: string }
 }
-export interface Draft { translation: string; stage: number; updatedAt: string }
+export interface Draft { translation: string; stage: number; updatedAt: string; intentionalEmpty?: boolean }
 export interface SessionStatus { authenticated: boolean; mode: string; user?: TinyUser | null; connectionEpoch?: number }
+export interface SessionRestoration { ok: boolean; message: string; sessionLost?: boolean; session?: SessionStatus }
 export interface ServiceResult<T = unknown> { ok: boolean; data?: T; status?: number; message?: string }
 export type TranslationProvider = 'google' | 'deepl' | 'llm'
 export type TranslationMode = 'web' | 'api'
@@ -106,7 +107,7 @@ export interface McpSettings {
 }
 export interface McpSettingsUpdate { enabled: boolean; port: number; defaultPrompt: string; textCountMode: McpSettings['textCountMode']; textCount: number; permissions: McpSettings['permissions']; rotateToken?: boolean }
 export interface McpDraftUpdate { accountId?: number; connectionEpoch?: number; projectId: number; stringId: number; draft: Draft }
-export interface McpRemoteSavedUpdate { accountId?: number; connectionEpoch?: number; projectId: number; stringId: number; item: StringItem; draftPresent: boolean; draftCleared: boolean }
+export interface McpRemoteSavedUpdate { accountId?: number; connectionEpoch?: number; projectId: number; stringId: number; item: StringItem; draftPresent: boolean; draftCleared: boolean; clearedDraft?: Draft }
 export interface TranslationSharedReference {
   recommendations?: Array<{ original: string; translation: string }>
   terms?: Array<{ term: string; translation: string; note?: string }>
@@ -185,13 +186,13 @@ export interface DesktopBridge {
   translatorView(state: { visible: boolean; bounds: { x: number; y: number; width: number; height: number } | null; provider?: TranslationProvider; text?: string; forceText?: boolean }): void
   exportData(content: string, defaultName: string): Promise<boolean>
   window(action: 'minimize' | 'maximize' | 'close'): void
-  onBeforeClose(callback: () => void): () => void
-  closeResponse(ok: boolean, message?: string): void
+  onBeforeClose(callback: (id: number) => void, cancelled: (id: number) => void): () => void
+  closeResponse(id: number, ok: boolean, message?: string): void
   getBuildInfo(): Promise<{ commit: string; sourceFingerprint: string; builtAt: string } | null>
   getAutoUpdateStatus(): Promise<ServiceResult<AutoUpdateState>>
   checkForUpdates(): Promise<ServiceResult<AutoUpdateState>>
   installUpdate(): Promise<ServiceResult>
   onAutoUpdateStatus(callback: (state: AutoUpdateState) => void): () => void
-  onSessionRestored(callback: (result: { ok: boolean; message: string; sessionLost?: boolean }) => void): () => void
+  onSessionRestored(callback: (result: SessionRestoration) => void): () => void
 }
 declare global { interface Window { scKit?: DesktopBridge; queryLocalFonts?: () => Promise<LocalFontData[]> } }

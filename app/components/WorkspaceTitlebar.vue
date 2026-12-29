@@ -1,12 +1,8 @@
 <script setup lang="ts">
 import { Minus, Square, X } from 'lucide-vue-next'
 import type { UnwrapNestedRefs } from 'vue'
-const props = defineProps<{ editor: UnwrapNestedRefs<ReturnType<typeof useEditor>>; caption?: string }>()
-async function windowAction(action: 'minimize' | 'maximize' | 'close') {
-  if (action === 'close') {
-    try { await props.editor.flushDraft(true) }
-    catch (reason) { props.editor.error = (reason as Error).message; return }
-  }
+defineProps<{ editor: UnwrapNestedRefs<ReturnType<typeof useEditor>>; caption?: string }>()
+function windowAction(action: 'minimize' | 'maximize' | 'close') {
   window.scKit?.window(action)
 }
 </script>

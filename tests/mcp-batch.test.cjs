@@ -1,7 +1,6 @@
 const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const path=require('node:path');
-const vm=require('node:vm');
 const {test}=require('node:test');
 const {createMcpHarness,delay}=require('./helpers/mcp-harness.cjs');
 const {Client}=require('@modelcontextprotocol/sdk/client/index.js');
@@ -82,6 +81,17 @@ test('matching drafts are removed with one batch persistence after direct save',
  assert.equal(result.succeeded,3);assert.equal(h.counts.draftPersistence,1);assert.deepEqual(h.state.drafts,{});
  assert.ok(result.results.every(row=>row.data.localDraftCleared));
 });
+test('an incomplete canonical row cannot acknowledge a batch save or remove a draft',async t=>{
+ const h=make(t);
+ h.state.drafts['8340/1']={translation:'译文 1',stage:1,updatedAt:'v1'};
+ const read=await readBatch(h,[1]);
+ h.state.onRead=async id=>{if(h.counts.puts)delete h.state.strings.get(id).original;};
+ const result=await h.call('mcpSaveTranslationsToParaTranz',{projectId:8340,items:writeItems(read)});
+ assert.equal(result.succeeded,1);
+ assert.equal(result.results[0].data.verified,false);
+ assert.equal(result.results[0].data.localDraftCleared,false);
+ assert.equal(h.state.drafts['8340/1'].translation,'译文 1');
+});
 test('edit mode preserves each original allowed stage and skips untranslated entries',async t=>{
  const h=make(t);for(const [id,stage]of[[1,3],[2,2]])Object.assign(h.state.strings.get(id),{translation:'已有译文',stage});
  const read=await readBatch(h);const result=await h.call('mcpSaveTranslationsToParaTranz',{projectId:8340,mode:'edit',items:writeItems(read)});
@@ -141,26 +151,35 @@ test('already committed batch remains successful when refreshing canonical data 
  assert.equal(result.succeeded,1);assert.match(result.results[0].data.refreshWarning,/已提交/);assert.equal(h.counts.puts,1);
 });
 
-function editorListener({dirty=false,account=1,epoch=7}={}){
- const source=fs.readFileSync(path.resolve(__dirname,'../app/composables/useEditor.ts'),'utf8');
- const start=source.indexOf('removeMcpRemoteSaved = window.scKit?.onMcpRemoteSaved(update => {');
- const end=source.indexOf('\n      try {',start);let callback;
- const previous={project:8340,id:1,translation:'old',stage:1};
- const context=vm.createContext({window:{scKit:{onMcpRemoteSaved:fn=>{callback=fn;return()=>{};}}},sessionInfo:{value:{user:{id:account},connectionEpoch:epoch}},
-  normalizeStringItem:item=>item,selected:{value:previous},text:{value:dirty?'manual edit':'old'},editStage:{value:1},dirty:{value:dirty},
-  items:{value:[previous]},drafts:{value:{}},inCurrentScope:()=>false,toParaTranzText:value=>value,draftStatus:{value:''},
-  updatedSortNeedsRefresh:false,suggestionsCache:{clear(){}},disputedStringsCache:{clear(){}},changing:false,translationDisplayCleared:{value:false}});
- vm.runInContext(source.slice(start,end),context);return {context,callback};
-}
-test('direct save updates a clean editor and preserves subsequent manual edits',()=>{
- for(const dirty of[false,true]){
-  const h=editorListener({dirty});h.callback({accountId:1,projectId:8340,stringId:1,item:{project:8340,id:1,translation:'new',stage:3},draftPresent:false,draftCleared:false});
-  assert.equal(h.context.text.value,dirty?'manual edit':'new');assert.equal(h.context.editStage.value,dirty?1:3);
+test('direct save updates a clean editor and preserves subsequent manual edits', async t => {
+ const { workspace, row } = await import('./helpers/editor-harness.mjs');
+ for (const dirty of [false, true]) {
+  const { editor, db } = await workspace(t, { mount: true });
+  if (dirty) editor.input('manual edit');
+  const saved = row(1, { translation:'new', stage:3 });
+  const update = { accountId:1, connectionEpoch:1, projectId:1, stringId:1, item:saved, draftPresent:false, draftCleared:false };
+  db.remoteSaved({ ...update, accountId:2 });
+  db.remoteSaved({ ...update, connectionEpoch:0 });
+  assert.equal(editor.selected.translation, '远端1');
+  db.remoteSaved(update);
+  assert.equal(editor.items[0].translation, 'new');
+  assert.equal(editor.selected.translation, 'new');
+  assert.equal(editor.text, dirty ? 'manual edit' : 'new');
+  assert.equal(editor.editStage, dirty ? 1 : 3);
  }
- const h=editorListener({account:2});h.callback({accountId:1,projectId:8340,stringId:1,item:{project:8340,id:1,translation:'wrong account',stage:3}});
- assert.equal(h.context.text.value,'old');assert.equal(h.context.selected.value.translation,'old');
- const prior=editorListener();prior.callback({accountId:1,connectionEpoch:6,projectId:8340,stringId:1,item:{project:8340,id:1,translation:'old connection',stage:3}});
- assert.equal(prior.context.text.value,'old');assert.equal(prior.context.selected.value.translation,'old');
+});
+test('a delayed direct-save notification preserves a newer local draft', async t => {
+ const { workspace, row } = await import('./helpers/editor-harness.mjs');
+ const { editor, db } = await workspace(t, { mount: true });
+ editor.input('newer local version');
+ await editor.flushDraft(true);
+ const update = { accountId:1, connectionEpoch:1, projectId:1, stringId:1, item:row(1, {translation:'earlier version'}),
+  draftPresent:true, draftCleared:true, clearedDraft:{translation:'earlier version',stage:1,updatedAt:'v1'} };
+ db.remoteSaved(update);
+ assert.equal(editor.text,'newer local version');
+ assert.equal(editor.drafts['1/1']?.translation,'newer local version');
+ assert.equal(editor.selected.translation,'earlier version');
+ assert.equal(editor.dirty,true);
 });
 test('official MCP client discovers and calls the three batch tools with validated schemas',async t=>{
  const h=make(t),reservation=http.createServer();await new Promise(resolve=>reservation.listen(0,'127.0.0.1',resolve));
@@ -180,4 +199,26 @@ test('official MCP client discovers and calls the three batch tools with validat
   const saved=await client.callTool({name:'save_translations_to_paratranz',arguments:{projectId:8340,mode:'save',items:writeItems(JSON.parse(fresh.content[0].text))}});
   assert.equal(JSON.parse(saved.content[0].text).succeeded,2);assert.equal(h.counts.batchPuts,1);assert.equal(h.counts.draftPersistence,2);
  }finally{await client.close();await handle.close();}
+});
+test('an explicitly saved automatic count of 25 survives a restart',async t=>{
+ const h=make(t);
+ const settings=h.run('({...defaultMcpSettings(),textCountMode:"automatic",textCount:25,rotateToken:true})');
+ await h.call('saveMcpSettings',settings);
+ const reloaded=h.run('readMcpSettings()');
+ assert.equal(reloaded.textCountMode,'automatic');assert.equal(reloaded.textCount,25);
+});
+test('MCP preserves leading and trailing whitespace in translations and still rejects blank input',async t=>{
+ const h=make(t),read=await readBatch(h,[1]);
+ const translation='  需要保留的文本  \n';
+ await h.call('mcpPrefillTranslation',{projectId:8340,...writeItems(read)[0],translation});
+ assert.equal(h.state.drafts['8340/1'].translation,translation);
+ assert.throws(()=>h.call('mcpTranslation','  \t'),/译文无效/);
+});
+test('unversioned MCP settings still migrate the legacy default count',t=>{
+ const h=make(t);
+ h.run(`fs.writeFileSync(mcpSettingsFile(),safeStorage.encryptString(JSON.stringify({
+   ...defaultMcpSettings(),token:'a'.repeat(43),textCountMode:'automatic',textCount:25
+ })))`);
+ const migrated=h.run('readMcpSettings()');
+ assert.equal(migrated.textCountMode,'manual');assert.equal(migrated.textCount,1);
 });

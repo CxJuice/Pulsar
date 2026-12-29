@@ -32,8 +32,17 @@ contextBridge.exposeInMainWorld('scKit', {
   openExternal: (url) => ipcRenderer.invoke('sc:external', url),
   exportData: (content, defaultName) => ipcRenderer.invoke('sc:export', content, defaultName),
   window: (action) => ipcRenderer.send('sc:window', action),
-  onBeforeClose: callback => { const listener = () => callback(); ipcRenderer.on('sc:prepare-close', listener); return () => ipcRenderer.removeListener('sc:prepare-close', listener); },
-  closeResponse: (ok, message = '') => ipcRenderer.send('sc:close-response', { ok, message }),
+  onBeforeClose: (callback, cancelled) => {
+    const prepare = (_event, id) => callback(id);
+    const resume = (_event, id) => cancelled(id);
+    ipcRenderer.on('sc:prepare-close', prepare);
+    ipcRenderer.on('sc:close-cancelled', resume);
+    return () => {
+      ipcRenderer.removeListener('sc:prepare-close', prepare);
+      ipcRenderer.removeListener('sc:close-cancelled', resume);
+    };
+  },
+  closeResponse: (id, ok, message = '') => ipcRenderer.send('sc:close-response', { id, ok, message }),
   getBuildInfo: () => ipcRenderer.invoke('sc:build-info'),
   getAutoUpdateStatus: () => ipcRenderer.invoke('sc:update-status'),
   checkForUpdates: () => ipcRenderer.invoke('sc:update-check'),

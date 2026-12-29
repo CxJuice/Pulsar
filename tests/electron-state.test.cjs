@@ -37,7 +37,7 @@ function harness(t, overrides = {}) {
     app: { getAppPath: () => folder, getPath: () => folder, setPath() {}, isPackaged: false },
     protocol: { registerSchemesAsPrivileged() {} },
     net: overrides.net || {},
-    ipcMain: { handle(name, action) { ipcHandlers.set(name, action); }, on() {} },
+    ipcMain: { handle(name, action) { ipcHandlers.set(name, action); }, on(name, action) { ipcHandlers.set(name, action); } },
     session: { defaultSession: getSession('default'), fromPartition: getSession },
     safeStorage: {
       isEncryptionAvailable: () => true,
@@ -60,8 +60,43 @@ function harness(t, overrides = {}) {
   });
   vm.runInContext(source, context, { filename: mainPath });
   const run = expression => vm.runInContext(expression, context);
-  return { run, context, folder, sessions, electron, ipcHandlers };
+  return { run, context, folder, sessions, electron, ipcHandlers, autoUpdater };
 }
+
+test('an unwritable diagnostics log cannot turn a confirmed save into a service failure', async t => {
+  const saved = { id: 9, translation: '已保存' };
+  const h = harness(t, { fetch: async () => ({ ok: true, status: 200, json: async () => saved }) });
+  const blocked = path.join(h.folder, 'app.log');
+  fs.mkdirSync(blocked);
+  const result = await h.run("serviceRequest('/rpc/save', 'POST', { stringId: 9 })");
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.data, saved);
+  await h.run('appLog.flush()');
+  assert.equal(fs.statSync(blocked).isDirectory(), true);
+});
+
+test('diagnostics batch writes in order, cap pending lines and rotate one previous log', async t => {
+  const h = harness(t);
+  const filename = path.join(h.folder, 'app.log');
+  const { createAppLog } = require('../electron/app-log.cjs');
+  const logger = createAppLog(filename, 16_384);
+  for (let index = 0; index < 300; index++) logger.write(`message ${index}`);
+  assert.equal(fs.existsSync(filename), false);
+  const flush = logger.flush();
+  logger.write('after\nflush');
+  await Promise.all([flush, logger.flush()]);
+  const lines = fs.readFileSync(filename, 'utf8').trim().split('\n');
+  assert.equal(lines.length, 257);
+  assert.match(lines[0], /message 44$/);
+  assert.match(lines.at(-2), /message 299$/);
+  assert.match(lines.at(-1), /after flush$/);
+  for (const value of ['一', '二']) {
+    for (let n = 0; n < 4; n++) logger.write(value.repeat(1024));
+    await logger.flush();
+  }
+  assert.match(fs.readFileSync(filename + '.1', 'utf8'), /一/);
+  assert.match(fs.readFileSync(filename, 'utf8'), /二/);
+});
 
 test('LLM URL, model, prompt and API key survive inactive-provider saves and rereading', t => {
   const h = harness(t);
@@ -76,6 +111,34 @@ test('LLM URL, model, prompt and API key survive inactive-provider saves and rer
   assert.equal('llmApiKey' in h.run('publicTranslationSettings()'), false);
   h.run(`saveTranslationSettings({ ...readTranslationSettings(), provider: 'llm', llmPrefixPrompt: '' })`);
   assert.equal(h.run('readTranslationSettings().llmPrefixPrompt'), '');
+});
+
+test('unreadable translation settings are never replaced by default provider preferences', async t => {
+  const h = harness(t);
+  h.run('validateSender = () => {}; registerIpc()');
+  const filename = path.join(h.folder, 'translation-settings.bin');
+  for (const damaged of [Buffer.from('broken'), h.electron.safeStorage.encryptString('[]')]) {
+    fs.writeFileSync(filename, damaged);
+    for (const [handler, input] of [
+      ['sc:translation-settings:get'],
+      ['sc:translation-selection:save', { provider: 'google' }],
+      ['sc:translation-settings:save', h.run('defaultTranslationSettings()')],
+    ]) {
+      const result = await h.ipcHandlers.get(handler)({}, input);
+      assert.equal(result.ok, false);
+      assert.match(result.message, /翻译设置.*备份/);
+      assert.deepEqual(fs.readFileSync(filename), damaged);
+    }
+  }
+  fs.writeFileSync(filename, h.electron.safeStorage.encryptString('{"provider":"llm","llmApiKey":"test-only"}'));
+  const restored = await h.ipcHandlers.get('sc:translation-settings:get')({});
+  assert.equal(restored.data.llmConfigured, true);
+  assert.equal('llmApiKey' in restored.data, false);
+  const original = fs.readFileSync(filename);
+  h.electron.safeStorage.decryptString = () => { throw Object.assign(new Error('Missing keyring'), { code: 'ENOENT' }); };
+  const blocked = await h.ipcHandlers.get('sc:translation-settings:save')({}, h.run('defaultTranslationSettings()'));
+  assert.equal(blocked.ok, false);
+  assert.deepEqual(fs.readFileSync(filename), original);
 });
 
 function tokenLoginHarness(t, { redirect = '/', cookies = true, serviceOk = true, requestError = false } = {}) {
@@ -164,6 +227,48 @@ test('Token login makes the exchanged web session available to presence authenti
   await h.run('presenceCredentials()');
   assert.equal(h.credentialCalls.at(-1).endpoint, '/internal/presence');
   assert.equal(h.credentialCalls.at(-1).body.cookie, 'sid=new-session');
+});
+
+test('local credential errors report a warning without concealing a completed account switch', async t => {
+  const h = tokenLoginHarness(t);
+  const key = path.join(h.folder, 'credentials.bin');
+  fs.writeFileSync(key, h.electron.safeStorage.encryptString(JSON.stringify({ token: '1'.repeat(32) })));
+  const encrypt = h.electron.safeStorage.encryptString;
+  h.electron.safeStorage.encryptString = input => {
+    if (input.includes('"token"')) throw new Error('keyring unavailable');
+    return encrypt(input);
+  };
+  const result = await h.ipcHandlers.get('sc:connect')({}, '2'.repeat(32), true, 0);
+  assert.equal(result.ok, true);
+  assert.equal(result.data.user.id, 2);
+  assert.match(result.message, /已登录.*Token/);
+  assert.equal(fs.existsSync(key), false);
+  assert.equal((await h.run('restoreConnection()')).ok, true);
+  assert.equal(h.submissions.length, 1);
+  assert.equal(h.credentialCalls.at(-1).body.cookie, 'sid=new-session');
+});
+
+test('a fresh profile is signed out quietly after one cookie read and no retry delays', async t => {
+  const h = harness(t);
+  const delays = [];
+  let reads = 0;
+  h.context.setTimeout = (run, duration) => { delays.push(duration); return setImmediate(run); };
+  h.electron.session.fromPartition('persist:paratranz').cookies.get = async () => { reads++; return []; };
+  const result = await h.run('restoreConnection()');
+  assert.equal(reads, 1);
+  assert.deepEqual(delays, []);
+  assert.equal(result.ok, true);
+  assert.equal(result.data.authenticated, false);
+  assert.equal(result.data.mode, 'none');
+});
+
+test('a legacy session without a preferences file is restored when a cookie exists', async t => {
+  const h = tokenLoginHarness(t);
+  const result = await h.run('restoreConnection()');
+  assert.equal(result.ok, true);
+  assert.equal(result.data.authenticated, true);
+  assert.equal(h.credentialCalls.length, 1);
+  assert.equal(h.credentialCalls[0].body.cookie, 'sid=previous-session');
 });
 
 test('manual Token login waits for startup connection restoration before submitting', async t => {
@@ -363,6 +468,23 @@ test('disconnect removes the saved login snapshot and the login session storage'
   assert.equal(result.ok, true);
   assert.equal(cleared, true);
   assert.equal(fs.existsSync(path.join(h.folder, 'paratranz-session.bin')), false);
+});
+
+test('partial logout still revokes the service session, warns, and does not poison the next login', async t => {
+  const h = tokenLoginHarness(t);
+  fs.mkdirSync(path.join(h.folder, 'credentials.bin'));
+  fs.writeFileSync(path.join(h.folder, 'paratranz-session.bin'), 'unusable');
+  h.sessions.get('persist:paratranz').clearStorageData = async () => { throw new Error('busy'); };
+  const result = await h.ipcHandlers.get('sc:disconnect')({});
+  assert.equal(result.ok, true);
+  assert.match(result.message, /断开.*未能清除/);
+  assert.equal(h.credentialCalls.length, 1);
+  assert.equal(h.credentialCalls[0].endpoint, '/credentials');
+  assert.equal(fs.existsSync(path.join(h.folder, 'paratranz-session.bin')), false);
+  await h.run('restoreConnection()');
+  assert.equal(h.credentialCalls.length, 1);
+  assert.equal((await h.ipcHandlers.get('sc:connect')({}, '2'.repeat(32), false, 0)).ok, true);
+  assert.equal(h.submissions.length, 1);
 });
 
 test('logout invalidates a login waiting for startup restoration and does not wait for that restoration', async t => {
@@ -705,4 +827,189 @@ test('canceled, failed and invalidated pending translations cannot populate the 
   h.run('postTranslationJson = fakeSend');
   for (let index = 0; index < 2; index++) await assert.rejects(h.run("translateToChinese('Original')"), /Synthetic unauthorized/);
   assert.equal(h.run('translationResultCache.entries.size'), 0); assert.equal(sends, 4);
+});
+
+function presenceHarness(t) {
+  const socket = new EventEmitter();
+  const claims = [], snapshots = [];
+  socket.timeout = () => socket;
+  socket.connect = () => { socket.connected = true; socket.emit('connect'); return socket; };
+  socket.disconnect = () => { socket.connected = false; socket.emit('disconnect'); return socket; };
+  socket.on('edit', (target, answer) => claims.push({ target, answer }));
+  const module = { exports: {} };
+  const presencePath = path.resolve(__dirname, '../electron/presence.cjs');
+  vm.runInNewContext(fs.readFileSync(presencePath, 'utf8'), {
+    module, setInterval, clearInterval,
+    require: name => name === 'socket.io-client' ? { io: () => socket } : requireFromMain(name),
+  }, { filename: presencePath });
+  const presence = module.exports({
+    credentials: async () => ({ ok: true, data: { userId: 1, headers: {} } }),
+    resolveProxy: async () => '', publish: value => snapshots.push(value), log() {},
+  });
+  t.after(() => presence.stop());
+  return { socket, claims, snapshots, select: stringId => presence.set({ projectId: 1, stringId }) };
+}
+
+test('presence sends one update per changed roster and preserves other editors', async t => {
+  const { socket, claims, snapshots, select } = presenceHarness(t);
+  await select(11);
+  socket.id = 'own';
+  socket.connect();
+  const other = { editing: 12, id: 2, editorSessionId: 'other', username: 'A' };
+  socket.emit('editors', [other]);
+  assert.equal(claims.length, 1);
+  const roster = [other, { editing: 11, id: 1, editorSessionId: 'own', username: 'B' }];
+  const before = snapshots.length;
+  socket.emit('editors', roster);
+  claims[0].answer(null, roster);
+  await select(11);
+  socket.emit('editors', structuredClone(roster));
+  assert.equal(snapshots.length, before + 1);
+  assert.equal(snapshots.at(-1).editors.length, 2);
+  await select(12);
+  assert.equal(claims.length, 1);
+  socket.emit('editors', []);
+  assert.equal(claims.at(-1).target, 12);
+});
+
+test('a delayed acknowledgement cannot overwrite state after the same socket reconnects', async t => {
+  const { socket, claims, snapshots, select } = presenceHarness(t);
+  await select(11);
+  socket.id = 'first';
+  socket.connect();
+  socket.emit('editors', []);
+  socket.disconnect();
+  socket.id = 'second';
+  socket.connect();
+  socket.emit('editors', []);
+  assert.equal(claims.length, 2);
+  const before = snapshots.length;
+  claims[0].answer(new Error('old timeout'));
+  assert.equal(snapshots.length, before);
+  await select(12);
+  assert.equal(claims.length, 2);
+  claims[1].answer(null, []);
+  assert.equal(claims.length, 3);
+  assert.equal(claims[2].target, 12);
+});
+
+function closeHarness(t) {
+  const h = harness(t);
+  const events = [];
+  const frame = { url: 'sckit://app/editor' };
+  const webContents = { mainFrame: frame, send: (...args) => events.push(args) };
+  const event = { sender: webContents, senderFrame: frame };
+  const closed = () => events.push(['window-closed']);
+  h.context.windowMock = { webContents, isDestroyed: () => false, close: closed };
+  h.autoUpdater.quitAndInstall = (...args) => events.push(['install', ...args]);
+  h.run("mainWindow = windowMock; autoUpdatesEnabled = true; autoUpdateState.status = 'downloaded'; registerIpc()");
+  return {
+    ...h, events,
+    install: () => h.ipcHandlers.get('sc:update-install')(event),
+    reply: (id, ok, message = '') => h.ipcHandlers.get('sc:close-response')(event, { id, ok, message }),
+  };
+}
+
+test('local packages have no inferred update feed and published packages use the intended platform', () => {
+  const filename = path.resolve(__dirname, '../electron-builder.config.cjs');
+  const load = env => {
+    const context = { require: createRequire(filename), module: { exports: {} }, __dirname: path.dirname(filename),
+      process: { env, platform: 'linux', arch: 'x64', cwd: () => path.dirname(filename) } };
+    vm.runInNewContext(fs.readFileSync(filename, 'utf8'), context);
+    return context.module.exports;
+  };
+  assert.equal(load({}).publish, null);
+  const origin = 'https://pulsar.42kit.com';
+  for (const [platform, arch] of [['win', 'x64'], ['linux', 'x64'], ['linux', 'arm64'], ['mac', 'universal']]) {
+    const { publish } = load({ SCKIT_UPDATE_URL: origin, CI_PLATFORM: platform, CI_ARCH: arch });
+    assert.equal(publish[0].provider, 'generic');
+    assert.equal(publish[0].url, `${origin}/${platform}/${arch}/`);
+  }
+  assert.throws(() => load({ SCKIT_UPDATE_URL: origin + ':9443' }), /HTTPS origin/);
+  assert.throws(() => load({ SCKIT_UPDATE_URL: origin, CI_PLATFORM: 'win', CI_ARCH: 'arm64' }), /Unsupported/);
+  assert.equal(load({}).publish, null);
+});
+
+test('manual macOS updates keep the official origin and universal package name', t => {
+  const h = harness(t);
+  const download = url => h.run(`macDmgDownloadUrl({files:[{url:${JSON.stringify(url)}}]})`);
+  const file = 'Pulsar-0.1.9-build.42-mac-universal.zip';
+  assert.equal(download(file), 'https://pulsar.42kit.com/mac/universal/Pulsar-0.1.9-build.42-mac-universal.dmg');
+  assert.equal(download('https://pulsar.42kit.com:9443/mac/universal/' + file), '');
+  assert.equal(download('https://pulsar.42kit.com/linux/x64/' + file), '');
+});
+
+test('update installation waits for persistence and ignores stale and duplicate close responses', async t => {
+  const h = closeHarness(t);
+  const installing = h.install();
+  assert.deepEqual(h.events, [['sc:prepare-close', 1]]);
+  assert.equal((await h.install()).ok, false);
+  h.reply(0, true);
+  assert.equal(h.events.length, 1);
+  h.reply(1, true);
+  h.reply(1, true);
+  assert.equal((await installing).ok, true);
+  assert.deepEqual(h.events, [['sc:prepare-close', 1], ['install', false, true]]);
+  assert.equal(h.run('closeApproved'), true);
+});
+
+test('a save failure or a rejected installer leaves the editor open and re-enables close checks', async t => {
+  const h = closeHarness(t);
+  const first = h.install();
+  h.reply(1, false, '本地写入失败');
+  assert.equal((await first).message, '本地写入失败');
+  assert.deepEqual(h.events.at(-1), ['sc:close-cancelled', 1]);
+  assert.equal(h.run('closeApproved'), false);
+  h.autoUpdater.quitAndInstall = () => { throw new Error('installer unavailable'); };
+  const second = h.install();
+  h.reply(1, true);
+  assert.deepEqual(h.events.at(-1), ['sc:prepare-close', 2]);
+  h.reply(2, true);
+  assert.equal((await second).message, 'installer unavailable');
+  assert.deepEqual(h.events.at(-1), ['sc:close-cancelled', 2]);
+  assert.equal(h.run('closeApproved'), false);
+});
+
+test('a late success cannot bypass an open close warning or a subsequent save check', async t => {
+  const h = closeHarness(t);
+  const decision = Promise.withResolvers();
+  h.electron.dialog.showMessageBox = async () => decision.promise;
+  const first = h.run('requestCloseCheck()');
+  h.reply(1, false, '模拟超时');
+  h.reply(1, true);
+  assert.equal((await h.run('requestCloseCheck()')).ok, false);
+  assert.equal(h.events.length, 1);
+  decision.resolve({ response: 0 });
+  assert.equal((await first).ok, false);
+  assert.equal(h.run('closeApproved'), false);
+  assert.deepEqual(h.events.at(-1), ['sc:close-cancelled', 1]);
+  const second = h.run('requestCloseCheck()');
+  h.reply(1, true);
+  assert.equal(h.run('closeApproved'), false);
+  h.reply(2, true);
+  assert.equal((await second).ok, true);
+  assert.deepEqual(h.events.at(-1), ['window-closed']);
+});
+
+test('a forced exit with unconfirmed edits does not silently install a downloaded update', async t => {
+  const h = closeHarness(t);
+  h.autoUpdater.autoInstallOnAppQuit = true;
+  h.electron.dialog.showMessageBox = async () => ({ response: 1 });
+  const closing = h.run('requestCloseCheck()');
+  h.reply(1, false, '保存失败');
+  assert.equal((await closing).ok, true);
+  assert.equal(h.autoUpdater.autoInstallOnAppQuit, false);
+  assert.deepEqual(h.events.at(-1), ['window-closed']);
+});
+
+test('a crashed renderer prompts immediately and cannot confirm an update', async t => {
+  const h = closeHarness(t);
+  h.context.windowMock.webContents.isCrashed = () => true;
+  let warned = false;
+  h.electron.dialog.showMessageBox = async () => { warned = true; return { response: 0 }; };
+  const closing = h.run('requestCloseCheck()');
+  assert.equal(warned, true);
+  assert.equal((await closing).ok, false);
+  assert.equal((await h.install()).ok, false);
+  assert.equal(h.events.some(([event]) => event === 'install' || event === 'sc:prepare-close'), false);
 });

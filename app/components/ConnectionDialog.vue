@@ -2,7 +2,7 @@
 import { X, LogIn } from 'lucide-vue-next'
 import type { SessionStatus } from '~/types/editor'
 defineProps<{ desktop: boolean }>()
-const emit = defineEmits<{ close: []; connected: [projectId: number, fileId: number, session: SessionStatus]; pending: [value: boolean] }>()
+const emit = defineEmits<{ close: []; connected: [projectId: number, fileId: number, session: SessionStatus, warning?: string]; pending: [value: boolean] }>()
 const busy = ref(false), root = ref<HTMLElement>(), form = ref<{ focus: () => void }>()
 const titleId = useId()
 function pending(value: boolean) { busy.value = value; emit('pending', value) }
@@ -26,7 +26,7 @@ onBeforeUnmount(() => { if (previousFocus?.isConnected) previousFocus.focus() })
       <div class="connection-mark"><LogIn :size="28" /></div>
       <h1 :id="titleId">登录 ParaTranz</h1>
       
-      <ConnectionForm ref="form" :desktop="desktop" @pending="pending" @connected="session => emit('connected', 0, 0, session)" />
+      <ConnectionForm ref="form" :desktop="desktop" @pending="pending" @connected="(session, warning) => emit('connected', 0, 0, session, warning)" />
       <button type="button" class="text-button login-defer" :disabled="busy" @click="emit('close')">暂不登录</button>
     </section>
   </div>

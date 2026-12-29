@@ -28,7 +28,7 @@ const navigation = inject<WorkspaceNavigation>('workspace-navigation')!
           <button v-if="editor.sessionInfo.mode === 'token'" class="button guide-continue" :disabled="navigation.blocked" @click="navigation.showConnection = true">切换网页登录（备选） <ArrowRight :size="16" /></button>
         </template>
         <template v-else>
-          <ConnectionForm :desktop="editor.desktop" :disabled="navigation.blocked" @pending="value => navigation.loginBusy = value" @connected="session => navigation.connected(0, 0, session)" />
+          <ConnectionForm :desktop="editor.desktop" :disabled="navigation.blocked" @pending="value => navigation.loginBusy = value" @connected="(session, warning) => navigation.connected(0, 0, session, warning)" />
         </template>
       </section>
     </div>

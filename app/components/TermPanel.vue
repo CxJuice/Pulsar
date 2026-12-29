@@ -5,7 +5,7 @@ import type { CommunityTranslationCandidate, LocalUnresolvedTerm, Term, TermPage
 import type { WorkspaceNavigation } from '~/composables/useWorkspaceNavigation'
 import { translationArchivedUrl, translationCollectionUrl, translationVoteUrl } from '~/data/communityTranslationSources'
 import { termTranslationAlternatives } from '~/utils/termHighlights'
-import { matchLocalUnresolvedTerms, mergeCommunityTranslationCandidate, mergeLocalUnresolvedTerms, readLocalUnresolvedTerms } from '~/utils/localUnresolvedTerms'
+import { isCommunityProject, matchLocalUnresolvedTerms, mergeCommunityTranslationCandidate, mergeLocalUnresolvedTerms, readLocalUnresolvedTerms } from '~/utils/localUnresolvedTerms'
 import { deleteProjectTerm, projectTermCatalogScope, readProjectTermCatalog, syncProjectTermCatalog, upsertProjectTerm } from '~/utils/projectTermCatalogCache'
 
 const props = defineProps<{ editor: UnwrapNestedRefs<ReturnType<typeof useEditor>> }>()
@@ -33,7 +33,7 @@ const formOpen = ref(false), snapshot = ref<Term | null>(null), operation = ref(
 const form = reactive({ term: '', translation: '', pos: 'noun', note: '', variants: '', caseSensitive: false })
 let catalogSequence = 0, communitySequence = 0, operationSequence = 0
 const blocked = computed(() => !props.editor.connected || !props.editor.sessionInfo.authenticated || catalogBusy.value || (scope.value === 'all' && communityBusy.value) || !!operation.value || props.editor.initializing || props.editor.listBusy || props.editor.reloadBusy)
-const communityProject = computed(() => String(props.editor.project.id).includes('8340'))
+const communityProject = computed(() => isCommunityProject(props.editor.project.id))
 const mergedCandidates = computed(() => {
   const entries = new Map<string, CommunityTranslationCandidate>()
   for (const entry of [...localTerms.value, ...communityEntries.value]) {

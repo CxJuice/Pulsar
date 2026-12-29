@@ -12,14 +12,19 @@
   const calls=[]; const record=(action,payload)=>{calls.push({action,payload:copy(payload||{}),at:Date.now()});document.documentElement.dataset.auditCalls=JSON.stringify(calls);};
   const translationRequests = new Map();
   const translationResultCache = new window.__auditTranslationResultCache();
-  let translationConfig = { delay: 150, failOnceText: '', slowAfterFirst: false, timeouts: {} };
+  const heldTranslations = new Set();
+  let translationConfig = { delay: 150, failOnceText: '', timeouts: {} };
   let translationStats = { active: 0, maximum: 0, started: 0, canceled: 0, attempts: {} };
   window.__auditConfigureTranslation = config => {
     if (translationRequests.size) throw new Error('Synthetic translations are still active');
-    translationConfig = { delay: 150, failOnceText: '', slowAfterFirst: false, timeouts: {}, ...config };
+    translationConfig = { delay: 150, failOnceText: '', timeouts: {}, ...config };
     translationStats = { active: 0, maximum: 0, started: 0, canceled: 0, attempts: {} };
   };
   window.__auditTranslationStats = () => copy(translationStats);
+  window.__auditReleaseTranslations = () => {
+    delete translationConfig.holdAfter;
+    for (const resolve of [...heldTranslations]) resolve();
+  };
   window.__auditDrafts = () => copy(drafts);
   window.__auditSetTerm = (term, translation) => {
     const row = terms.find(item => item.term === term);
@@ -50,10 +55,11 @@
       if(action==='projects') return ok([{id:4242,name:project.name,permission:3}]);
       if(action==='project') return ok(project);
       if(action==='files') return ok(files);
-      if(action==='drafts') return ok(drafts);
+      if(['draft','drafts','legacyDrafts','claimLegacyDrafts'].includes(action) && (!authenticated || p.accountId!==1)) return {ok:false,status:403,message:'草稿账号与当前登录账号不一致'};
+      if(action==='drafts') return ok(Object.fromEntries(Object.entries(drafts).filter(([key])=>!p.projectId || key.startsWith(p.projectId+'/'))));
       if(action==='legacyDrafts') return ok({count:0});
       if(action==='claimLegacyDrafts') return ok({imported:0});
-      if(action==='draft'){const k=p.projectId+'/'+p.stringId;if(p.remove)delete drafts[k];else drafts[k]={translation:p.translation,stage:p.stage,updatedAt:p.updatedAt};return ok({saved:true});}
+      if(action==='draft'){const k=p.projectId+'/'+p.stringId;if(p.remove)delete drafts[k];else drafts[k]={translation:p.translation,stage:p.stage,updatedAt:p.updatedAt,...(p.intentionalEmpty?{intentionalEmpty:true}:{})};return ok({saved:true});}
       if(action==='strings'){let rows=strings.filter(s=>(!p.fileId||s.fileId===p.fileId)&&(p.stage==null||s.stage===p.stage));const q=(p.text||'').toLowerCase();if(q)rows=rows.filter(s=>(p.searchMode==='text'?[s.original,s.translation,s.key].join(' '):String(s[p.searchMode]||'')).toLowerCase().includes(q));const order=Array.isArray(p.filterParams)?p.filterParams.find(([name])=>name==='orderBy')?.[1]:p.orderBy;if(order==='key')rows.sort((a,b)=>a.key.localeCompare(b.key)||a.id-b.id);else if(order==='-updatedAt')rows.sort((a,b)=>String(b.updatedAt).localeCompare(String(a.updatedAt))||b.id-a.id);const size=p.pageSize||50;const count=Math.max(1,Math.ceil(rows.length/size));const page=Math.max(1,Math.min(p.page||1,count));return ok({results:rows.slice((page-1)*size,page*size),rowCount:rows.length,pageCount:count,page,pageSize:size});}
       if(action==='string') return ok(strings.find(s=>s.id===p.stringId));
       if(action==='save'){const row=strings.find(s=>s.id===p.stringId);const overwroteConflict=row.translation!==p.expectedTranslation||row.updatedAt!==p.expectedUpdatedAt;Object.assign(row,{translation:p.translation,stage:p.stage,updatedAt:new Date().toISOString()});return ok({...row,overwroteConflict});}
@@ -69,6 +75,9 @@
     async connect(){authenticated=true;return ok(session());},async login(){authenticated=true;return ok(session());},async disconnect(){authenticated=false;return ok(null);},
     async getTranslationSettings(){return ok(settings);},async saveTranslationSettings(value){settings={...settings,...copy(value)};translationResultCache.clear();return ok(settings);},async saveTranslationSelection(value){settings={...settings,...value};translationResultCache.clear();return ok(settings);},
     async testProxy(proxy){return ok({proxy,ok:true,results:[]});},
+    async getMcpSettings(){return ok({enabled:false,running:false,error:'',lifecycle:'stopped',activeRequests:0});},
+    auxCustomizationOverlay(){},
+    async cancelRequest(id){record('cancelRequest',{id});return ok(null);},
     async translateToChinese(text,context,id){
       record('translate',{text,context,id});
       const startedAt = Date.now(), generation = translationResultCache.generation;
@@ -85,21 +94,25 @@
           translationStats.started++;
           translationStats.attempts[text] = (translationStats.attempts[text] || 0) + 1;
           translationStats.maximum = Math.max(translationStats.maximum, ++translationStats.active);
-          const delay = translationConfig.delay * (translationConfig.slowAfterFirst && translationStats.started > 1 ? 10 : 1);
           return new Promise((resolve,reject) => {
-            let settled = false;
+            let settled = false, timer;
             const finish = (callback,result) => {
               if (settled) return;
               settled = true; clearTimeout(timer);
+              heldTranslations.delete(complete);
               controller.signal.removeEventListener('abort', abort);
               translationStats.active--; callback(result);
             };
             const abort = () => finish(reject,new Error('翻译已取消'));
-            const timer = setTimeout(() => {
+            const complete = () => {
               if (translationConfig.timeouts[text] > 0) { translationConfig.timeouts[text]--; finish(reject,Object.assign(new Error('翻译请求超时'),{status:504})); }
               else if (text === translationConfig.failOnceText) { translationConfig.failOnceText = ''; finish(reject,new Error('本地模拟翻译失败')); }
               else finish(resolve,{text:'本地模拟译文：'+text,provider:settings.provider});
-            }, delay);
+            };
+            // Use an explicit barrier for races. A slow CI worker should not
+            // cause a simulated request to complete before the Stop click.
+            if (translationStats.started > translationConfig.holdAfter) heldTranslations.add(complete);
+            else timer = setTimeout(complete, translationConfig.delay);
             controller.signal.addEventListener('abort',abort,{once:true});
             if (controller.signal.aborted) abort();
           });
@@ -112,7 +125,14 @@
     },
     async cancelTranslation(id){record('cancelTranslation',{id});translationRequests.get(id)?.();return ok(null);},
     async fetchCommunityTranslationCandidates(){return ok({entries:[],warnings:[],fetchedAt:new Date().toISOString()});},
-    async openExternal(){},async exportData(){return true;},window(){},translatorView(){},onAuxCustomizationAction(){return ()=>{};},onBeforeClose(){return ()=>{};},closeResponse(){},onSessionRestored(){return ()=>{};},async getBuildInfo(){return null;},
+    async openExternal(){},async exportData(){return true;},window(){},translatorView(){},onAuxCustomizationAction(){return ()=>{};},async getBuildInfo(){return null;},
+    onBeforeClose(prepare, cancel) {
+      window.__auditPrepareClose = prepare;
+      window.__auditCancelClose = cancel;
+      return () => { delete window.__auditPrepareClose; delete window.__auditCancelClose; };
+    },
+    closeResponse(id, ok, message) { record('closeResponse', { id, ok, message }); },
+    onSessionRestored(callback) { window.__auditSessionRestored = callback; return () => { delete window.__auditSessionRestored; }; },
     async lookupCambridge(query){return ok({word:query,url:'https://dictionary.cambridge.org/',ukPronunciation:'',usPronunciation:'',entries:[]});},async openCambridgeOriginal(){},
     async getAutoUpdateStatus(){return ok({status:'disabled',version:'',percent:0});},onAutoUpdateStatus(){return ()=>{};}
   };

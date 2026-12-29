@@ -1,15 +1,19 @@
 <script setup lang="ts">
 import type { LocalUnresolvedTerm, Term } from '~/types/editor'
-import { highlightTerms, termDescription } from '~/utils/termHighlights'
+import { createTermHighlighter, termDescription } from '~/utils/termHighlights'
+import { localTermCandidates } from '~/utils/localUnresolvedTerms'
 import { searchHighlightParts } from '~/utils/searchHighlight'
 const props = defineProps<{ text: string; breaks?: boolean; interactive?: boolean; disabled?: boolean; terms?: Term[]; unresolvedTerms?: LocalUnresolvedTerm[]; searchQuery?: string }>()
 const emit = defineEmits<{ insert: [token: string]; term: [terms: Term[], position: { x: number; y: number; focus: boolean }] }>()
 const termRecognitionEnabled = inject<Ref<boolean>>('workspace-term-recognition')!
 const termExemptionPatterns = inject<Ref<RegExp[]>>('workspace-term-exemption-patterns')!
-const unresolvedTermIds = computed(() => new Set((props.unresolvedTerms || []).flatMap((entry, index) => entry.sourceType === '归档' ? [] : [-index - 1])))
+// CR is ignored by the source display; only the literal \n marker controls wrapping.
+const displayText = computed(() => props.text.replace(/\r/g, ''))
+const localCandidates = computed(() => localTermCandidates(displayText.value, props.unresolvedTerms || []))
+const unresolvedTermIds = computed(() => new Set(localCandidates.value.flatMap((entry, index) => entry.sourceType === '归档' ? [] : [-index - 1])))
 const recognizedTerms = computed(() => [
   ...(termRecognitionEnabled.value ? props.terms || [] : []),
-  ...(props.unresolvedTerms || []).map((entry, index): Term => ({
+  ...localCandidates.value.map((entry, index): Term => ({
     id: -index - 1,
     term: entry.source,
     translation: entry.sourceType === '归档' ? entry.candidates[0] || '' : '',
@@ -20,8 +24,6 @@ const recognizedTerms = computed(() => [
 ])
 const describeTerms = (terms: Term[]) => termDescription(terms, termExemptionPatterns.value)
 const hasUnresolvedTerm = (terms?: Term[]) => !!terms?.some(term => unresolvedTermIds.value.has(term.id))
-// CR is ignored by the source display; only the literal \n marker controls wrapping.
-const displayText = computed(() => props.text.replace(/\r/g, ''))
 function hasActiveTextSelection() {
   const selection = window.getSelection()
   return !!selection && !selection.isCollapsed
@@ -41,10 +43,11 @@ function insertTerm(event: MouseEvent, terms: Term[]) {
     focus: keyboard,
   })
 }
+const highlight = computed(() => createTermHighlighter(recognizedTerms.value))
 const pieces = computed(() => {
   const pattern = /<\/?[A-Za-z][^>]*>|~\w+\([^)]*\)|\\n|\{\{[^}]+\}\}|\{\w+\}|%(?:\d+\$)?[sdif]/g
   const result: Array<{ text: string; token: boolean; newline?: boolean; terms?: Term[]; searchParts?: ReturnType<typeof searchHighlightParts> }> = []
-  const plain = (text: string) => result.push(...highlightTerms(text, recognizedTerms.value, 'source', termExemptionPatterns.value).map(piece => ({ ...piece, token: false, searchParts: searchHighlightParts(piece.text, props.searchQuery || '') })))
+  const plain = (text: string) => result.push(...highlight.value(text).map(piece => ({ ...piece, token: false, searchParts: searchHighlightParts(piece.text, props.searchQuery || '') })))
   let start = 0
   for (const match of displayText.value.matchAll(pattern)) {
     if (match.index! > start) plain(displayText.value.slice(start, match.index))

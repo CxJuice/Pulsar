@@ -93,7 +93,7 @@ UI_CHECK = r'''async (page) => {
   const concurrency = batch.getByRole('spinbutton', { name: '并发数量' });
   await concurrency.fill('4');
   await concurrency.blur();
-  await page.evaluate(() => window.__auditConfigureTranslation({ delay: 2000 }));
+  await page.evaluate(() => window.__auditConfigureTranslation({ holdAfter: 0 }));
   await batch.getByRole('button', { name: '开始翻译并预填充' }).click();
   await page.waitForFunction(() => window.__auditTranslationStats().active === 4);
   if (await concurrency.isEnabled()) throw new Error('Concurrency changed during an active batch');
@@ -131,7 +131,7 @@ UI_CHECK = r'''async (page) => {
   await concurrency.fill('4');
   await concurrency.blur();
   await batch.getByRole('radio', { name: /保存到 ParaTranz/ }).check();
-  await page.evaluate(() => window.__auditConfigureTranslation({ delay: 150, slowAfterFirst: true }));
+  await page.evaluate(() => window.__auditConfigureTranslation({ holdAfter: 1 }));
   await batch.getByRole('button', { name: '开始翻译并预填充' }).click();
   await page.waitForFunction(() => JSON.parse(document.documentElement.dataset.auditCalls).some(call => call.action === 'save'));
   await page.waitForFunction(() => window.__auditTranslationStats().active === 4 && window.__auditTranslationStats().started >= 5);
@@ -183,7 +183,7 @@ SINGLE_CONTEXT_CHECK = r'''async (page) => {
   await expectResult('Avenger Combat Helmet Red');
   if ((await page.evaluate(() => window.__auditTranslationStats())).started !== 3) throw new Error('Forced translation did not bypass the result cache');
   await page.evaluate(() => window.__auditSetTerm('Red', '新的红色译名'));
-  await page.getByRole('button', { name: /^项目术语|^术语/ }).click();
+  await page.locator('.aux-dock-tab').filter({ hasText: /术语/ }).click();
   await page.getByRole('button', { name: '刷新术语', exact: true }).click();
   await page.getByText('新的红色译名', { exact: true }).waitFor();
   await page.getByRole('button', { name: '翻译', exact: true }).click();
@@ -196,12 +196,13 @@ SINGLE_CONTEXT_CHECK = r'''async (page) => {
     const settings = (await window.scKit.getTranslationSettings()).data;
     const saved = await window.scKit.saveTranslationSettings({ ...settings, llmPrefixPrompt: 'New style' });
     window.dispatchEvent(new CustomEvent('sckit:translation-settings-updated', { detail: saved.data }));
-    window.__auditConfigureTranslation({ delay: 800 });
+    window.__auditConfigureTranslation({ holdAfter: 0 });
   });
   await select('KEY_039', 'Avenger Combat Helmet Blue');
   await translate.click();
   await page.waitForFunction(() => window.__auditTranslationStats().active === 1);
   await select('KEY_038', 'Avenger Combat Helmet Carbon Fiber');
+  await page.evaluate(() => window.__auditReleaseTranslations());
   await translate.click();
   await expectResult('Avenger Combat Helmet Carbon Fiber');
   const switched = await page.evaluate(() => window.__auditTranslationStats());
@@ -225,7 +226,7 @@ GROUP_CONTEXT_CHECK = r'''async (page) => {
     variants.forEach((source, index) => window.__auditSetOriginal(121 + index, source));
     const settings = (await window.scKit.getTranslationSettings()).data;
     await window.scKit.saveTranslationSettings({ ...settings, provider: 'llm', mode: 'api', llmModel: 'synthetic-model', llmConfigured: true });
-    window.__auditConfigureTranslation({ delay: 1500 });
+    window.__auditConfigureTranslation({ holdAfter: 0 });
   });
   await page.getByRole('button', { name: /审计测试项目 #4242/ }).click();
   await page.getByRole('main', { name: '项目文件管理' }).getByRole('button', { name: /audit.strings.*开始翻译/ }).click();
@@ -237,6 +238,7 @@ GROUP_CONTEXT_CHECK = r'''async (page) => {
   await batch.getByRole('spinbutton', { name: '并发数量' }).fill('6');
   await batch.getByRole('button', { name: '开始翻译并预填充' }).click();
   await page.waitForFunction(() => window.__auditTranslationStats().active === 6);
+  await page.evaluate(() => window.__auditReleaseTranslations());
   const sent = await page.evaluate(() => JSON.parse(document.documentElement.dataset.auditCalls).filter(call => call.action === 'translate').map(call => call.payload));
   if (sent.length !== 6) throw new Error('Grouped translations waited for a model warmup or were serialized');
   const helmets = sent.filter(call => call.text.startsWith('Avenger'));
@@ -267,7 +269,7 @@ SAVE_NEXT_CHECK = r'''async (page) => {
   await page.evaluate(async () => {
     if (!window.__auditDrafts) throw new Error('Save-next regression requires the local fixture');
     for (const [id, translation] of [[122, '下一条本地预填充'], [151, '跨页本地预填充'], [154, '']]) {
-      await window.scKit.request('draft', { projectId: 4242, stringId: id, translation, stage: 0, updatedAt: new Date().toISOString() });
+      await window.scKit.request('draft', { accountId: 1, projectId: 4242, stringId: id, translation, stage: 0, intentionalEmpty: translation === '', updatedAt: new Date().toISOString() });
     }
     window.__auditSetRemote(152, '下一条远端预填充');
     window.__auditSetRemote(154, '待删除远端译文');
@@ -438,6 +440,252 @@ SUGGESTION_NAVIGATION_CHECK = r'''async (page) => {
 }'''
 
 
+PREFILL_CLOSE_CHECK = r'''async (page) => {
+  await page.goto('http://127.0.0.1:3001/');
+  await page.getByRole('button', { name: /审计测试项目 #4242/ }).click();
+  await page.getByRole('main', { name: '项目文件管理' }).getByRole('button', { name: /audit.strings.*开始翻译/ }).click();
+  await page.evaluate(() => {
+    if (!window.__auditPrepareClose) throw new Error('Requires the local close bridge');
+    const base = window.scKit.request.bind(window.scKit);
+    window.__attempts = [];
+    window.scKit.request = async (action, payload, ...rest) => {
+      if (action === 'save') {
+        window.__attempts.push(payload);
+        if (window.__attempts.length === 1) return { ok: false, status: 503, message: '模拟提交失败' };
+        await new Promise(resolve => { window.__finishSave = resolve; });
+      }
+      return base(action, payload, ...rest);
+    };
+  });
+  const button = name => page.getByRole('button', { name, exact: true });
+  await page.getByRole('checkbox', { name: '选择词条 KEY_040', exact: true }).check();
+  await button('全文翻译并预填充').click();
+  await page.getByRole('radio', { name: /保存到 ParaTranz/ }).check();
+  await button('开始翻译并预填充').click();
+  await button('重试失败项').click();
+  await page.waitForFunction(() => !!window.__finishSave);
+  await page.evaluate(() => window.__auditPrepareClose(21));
+  await page.locator('.app-shell[inert]').waitFor();
+  await page.getByText(/当前条目保存完成后将停止/).waitFor();
+  await page.evaluate(() => {
+    if (JSON.parse(document.documentElement.dataset.auditCalls).some(call => call.action === 'closeResponse')) throw new Error('Close approved while save is still running');
+    if (!window.__auditDrafts()['4242/121'] || window.__attempts[0].translation !== window.__attempts[1].translation) throw new Error('Retry lost the generated draft');
+    window.__finishSave();
+  });
+  await page.waitForFunction(() => JSON.parse(document.documentElement.dataset.auditCalls).some(call => call.action === 'closeResponse' && call.payload.id === 21 && call.payload.ok));
+  await page.evaluate(() => {
+    if (window.__attempts.length !== 2 || window.__auditTranslationStats().started !== 1 || window.__auditDrafts()['4242/121']) throw new Error('Unexpected retries or retained draft after save');
+    window.__auditCancelClose(21);
+  });
+  await page.locator('.app-shell:not([inert])').waitFor();
+  return 'Prefill retry reuses the generated translation and closing waits for the submitted write.';
+}'''
+
+
+EDITOR_INPUT_CHECK = r'''async (page) => {
+  await page.goto('http://127.0.0.1:3001/');
+  await page.getByRole('button', { name: /审计测试项目 #4242/ }).waitFor();
+  await page.evaluate(() => {
+    if (!window.__auditDrafts) throw new Error('Requires the local editor fixture');
+    const base = window.scKit.request.bind(window.scKit);
+    window.scKit.request = async (action, payload = {}, ...rest) => {
+      const result = await base(action, payload, ...rest);
+      if (action === 'strings' && payload.stage == null && result.data?.results[0]?.id === 101) result.data.results[0].stage = 9;
+      return result;
+    };
+  });
+  const button = name => page.getByRole('button', { name, exact: true });
+  const field = page.getByRole('textbox', { name: '译文', exact: true });
+  const expect = value => page.waitForFunction(value => document.querySelector('#workspace-translation')?.value === value, value);
+  await page.getByRole('button', { name: /审计测试项目 #4242/ }).click();
+  await button('编辑全部文本').click();
+  await button('打开词条 KEY_059').click();
+  await expect('测试译文 2');
+  await field.focus();
+  await field.press('Control+End');
+  await field.pressSequentially('test');
+  await field.evaluate(el => {
+    el.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+    const old = el.value;
+    for (const data of ['wen', '文', '文字']) {
+      const options = { inputType: 'insertCompositionText', data, isComposing: true, bubbles: true };
+      el.dispatchEvent(new InputEvent('beforeinput', options));
+      el.value = old + data;
+      el.dispatchEvent(new InputEvent('input', options));
+    }
+    el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true }));
+    el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true }));
+    el.dispatchEvent(new CompositionEvent('compositionend', { data: '文字', bubbles: true }));
+  });
+  await expect('测试译文 2test文字');
+  await field.press('Control+z');
+  await expect('测试译文 2test');
+  await field.press('Control+Shift+z');
+  await expect('测试译文 2test文字');
+  if (await page.evaluate(() => JSON.parse(document.documentElement.dataset.auditCalls).some(call => call.action === 'save'))) throw new Error('IME confirmation submitted a translation');
+  await button('选择提交方式').click();
+  await page.getByRole('menuitemradio', { name: /只保存/ }).click();
+  await button('只保存').click();
+  await page.waitForFunction(() => JSON.parse(document.documentElement.dataset.auditCalls).some(call => call.action === 'draft' && call.payload.remove));
+  const saved = await page.evaluate(() => JSON.parse(document.documentElement.dataset.auditCalls).find(call => call.action === 'save')?.payload);
+  if (saved?.stringId !== 102 || saved.stage !== 1) throw new Error('The previous row locked a normal submission');
+  await field.press('Control+z');
+  await expect('测试译文 2test');
+  await field.press('Control+y');
+  await expect('测试译文 2test文字');
+  await field.fill('第一行\n第二行');
+  const switchLines = () => button('切换原文、译文换行显示与 API/AI 换行替换').click();
+  await switchLines();
+  await expect('第一行\\n第二行');
+  await field.press('Control+z');
+  await expect('测试译文 2test文字');
+  await field.press('Control+y');
+  await switchLines();
+  await expect('第一行\n第二行');
+  return 'Editor input passed with IME confirmation, locked row navigation, undo after save and newline display.';
+}'''
+
+
+PROJECT_SECTIONS_CHECK = r'''async (page) => {
+  await page.goto('http://127.0.0.1:3001/');
+  await page.getByRole('button', { name: /审计测试项目 #4242/ }).waitFor();
+  await page.evaluate(() => {
+    if (!window.__auditDrafts) throw new Error('Requires the local fixture');
+    const request = window.scKit.request.bind(window.scKit);
+    window.__sections = [];
+    let renameAttempts = 0;
+    window.scKit.request = async (action, p = {}, ...rest) => {
+      if (action === 'projects') return { ok: true, data: [{ id: 4242, name: '审计测试项目', permission: 3 }, { id: 4343, name: '后一个项目', permission: 3 }] };
+      if (action === 'legacyDrafts') return { ok: true, data: { count: p.projectId === 4242 ? 2 : 0 } };
+      if (action === 'renameFile') return { ok: true, data: { id: p.fileId, name: p.name, project: ++renameAttempts === 1 ? 4343 : 4242 } };
+      if (action === 'projectSection' || action === 'projectTerms') {
+        window.__sections.push([p.projectId, p.section || 'terms']);
+        if (p.section === 'leaderboard') return { ok: true, data: Array.from({ length: 51 }, (_, id) => ({ id, user: { username: 'user-' + id }, points: id })) };
+        if (p.section === 'issues') {
+          if (p.status === 0) await new Promise(resolve => { window.__releaseFirst = resolve; });
+          return { ok: true, data: [{ id: 1, title: p.status === 1 ? '最新讨论' : '旧讨论', status: p.status || 0 }] };
+        }
+        if (action === 'projectSection') return { ok: true, data: [] };
+      }
+      const result = await request(action, p, ...rest);
+      if (action === 'project' && p.projectId === 4343) Object.assign(result.data, { id: 4343, name: '后一个项目' });
+      if (action === 'files' && p.projectId === 4343) result.data = result.data.map(file => ({ ...file, id: file.id + 1000, project: 4343 }));
+      return result;
+    };
+  });
+  const button = name => page.getByRole('button', { name, exact: true });
+  const section = async label => {
+    await page.locator('.sidebar-project-navigation-item').filter({ hasText: label }).click();
+    await page.getByRole('heading', { name: label, exact: true }).first().waitFor();
+  };
+  await button('刷新项目列表').click();
+  const second = page.locator('.sidebar-project').filter({ hasText: '后一个项目' });
+  await second.waitFor();
+  const first = page.locator('.sidebar-project').filter({ hasText: '审计测试项目' });
+  await first.click();
+  await button('编辑全部文本').click();
+  await page.getByRole('textbox', { name: '译文', exact: true }).waitFor();
+  await first.click();
+  await button('导入到当前账号').waitFor();
+  await button('重命名文件 audit.strings').click();
+  await page.locator('#sidebar-edit-name').fill('confirmed.strings');
+  await button('保存修改').click();
+  await page.getByRole('alert').filter({ hasText: '核对' }).waitFor();
+  if (!await button('重命名文件 audit.strings').isVisible()) throw new Error('Wrong-project response changed a file name');
+  await button('保存修改').click();
+  await button('重命名文件 confirmed.strings').waitFor();
+  await section('讨论');
+  const filter = page.getByRole('combobox', { name: '讨论状态' });
+  await filter.selectOption('0');
+  await page.waitForFunction(() => !!window.__releaseFirst);
+  await filter.selectOption('1');
+  await page.locator('.discussion-entry').filter({ hasText: '最新讨论' }).waitFor();
+  await page.evaluate(() => { window.__releaseFirst(); return new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))); });
+  if (await page.locator('.discussion-entry').filter({ hasText: '旧讨论' }).count()) throw new Error('Slow filter results replaced the newer reply');
+  await section('排行榜');
+  await button('下一页').click();
+  await page.locator('.leaderboard-entry').filter({ hasText: 'user-0' }).waitFor();
+  if (await button('下一页').isEnabled()) throw new Error('Leaderboard allowed an empty page past the last member');
+  await page.getByRole('textbox', { name: '搜索排行榜' }).fill('user-50');
+  await page.locator('.leaderboard-entry').filter({ hasText: 'user-50' }).waitFor();
+  await section('术语');
+  await page.locator('.term-table').getByText('账户/账号', { exact: true }).waitFor();
+  await page.evaluate(() => window.__auditSetTerm('account', '校正术语'));
+  await page.getByTitle('重新载入', { exact: true }).click();
+  await page.locator('.term-table').getByText('校正术语', { exact: true }).waitFor();
+  await second.click();
+  await page.locator('.sidebar-project-navigation-heading').filter({ hasText: '后一个项目' }).waitFor();
+  await page.waitForFunction(() => !document.querySelector('.project-loading-status')?.offsetHeight);
+  await page.getByRole('heading', { name: '后一个项目', exact: true }).waitFor();
+  if (await button('导入到当前账号').count()) throw new Error('Legacy draft prompt belongs to the previous project');
+  const calls = await page.evaluate(() => window.__sections);
+  if (calls.some(([id]) => id === 4343)) throw new Error('Inactive sections reloaded for the new project');
+  if (calls.filter(([, name]) => name === 'leaderboard').length !== 1) throw new Error('Local paging repeated the API request');
+  await section('讨论');
+  await page.locator('.discussion-entry').filter({ hasText: '旧讨论' }).waitFor();
+  if (!await page.evaluate(() => window.__sections.some(([id, name]) => id === 4343 && name === 'issues'))) throw new Error('The newly opened section reused another project');
+  return 'Project sections discard stale replies, load on demand and page local data without extra requests.';
+}'''
+
+
+PROXY_CHANGE_CHECK = r'''async (page) => {
+  await page.goto('http://127.0.0.1:3001/');
+  await page.getByRole('button', { name: /审计测试项目 #4242/ }).click();
+  await page.getByRole('button', { name: '编辑全部文本' }).click();
+  await page.getByRole('textbox', { name: '译文', exact: true }).fill('需要保留的人工编辑');
+  const projectSearch = page.getByRole('textbox', { name: '搜索项目', exact: true });
+  await projectSearch.fill('审计');
+  await page.locator('.sidebar-settings').click();
+  await page.locator('#settings-tab-mcp').click();
+  await page.evaluate(() => {
+    window.scKit.saveMcpSettings = async settings => {
+      if (settings.permissions.prefillDrafts) throw new Error('The unchecked permission was lost');
+      await new Promise(resolve => { window.__finishPermissions = resolve; });
+      return { ok: true, data: { ...settings, running: false, url: '', error: '', activeRequests: 0 } };
+    };
+  });
+  await page.getByRole('checkbox', { name: '写入本机草稿', exact: true }).uncheck();
+  await page.evaluate(() => window.__auditPrepareClose(22));
+  await page.waitForFunction(() => !!window.__finishPermissions);
+  await page.evaluate(() => {
+    if (JSON.parse(document.documentElement.dataset.auditCalls).some(call => call.action === 'closeResponse')) throw new Error('Close approved before applying MCP settings');
+    window.__finishPermissions();
+  });
+  await page.waitForFunction(() => JSON.parse(document.documentElement.dataset.auditCalls).some(call => call.action === 'closeResponse' && call.payload.id === 22 && call.payload.ok));
+  await page.evaluate(() => window.__auditCancelClose(22));
+  await page.locator('#settings-tab-translation').click();
+  await page.getByRole('combobox', { name: '代理方式' }).selectOption('system');
+  await page.evaluate(() => {
+    if (!window.__auditSessionRestored) throw new Error('Requires the local session bridge');
+    window.scKit.saveTranslationSettings = async () => {
+      await new Promise(resolve => { window.__finishProxy = resolve; });
+      const failure = { ok: false, sessionLost: true, message: '模拟代理和回滚失败' };
+      window.__auditSessionRestored(failure);
+      return failure;
+    };
+  });
+  await page.locator('.translation-settings-footer button[type=submit]').click();
+  await page.waitForFunction(() => !!window.__finishProxy);
+  if (await page.locator('.sidebar-project').isEnabled()) throw new Error('Project navigation was available mid-restart');
+  await page.evaluate(() => window.__auditPrepareClose(23));
+  await page.locator('.app-shell[inert]').waitFor();
+  await page.evaluate(async () => {
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    if (JSON.parse(document.documentElement.dataset.auditCalls).some(call => call.action === 'closeResponse' && call.payload.id === 23)) throw new Error('Closed during a proxy restart');
+    window.__finishProxy();
+  });
+  await page.waitForFunction(() => JSON.parse(document.documentElement.dataset.auditCalls).some(call => call.action === 'closeResponse' && call.payload.id === 23 && !call.payload.ok));
+  await page.evaluate(() => window.__auditCancelClose(23));
+  await page.locator('.translation-settings-footer [role=alert]').waitFor();
+  if ((await page.evaluate(() => window.__auditDrafts()))['4242/101']?.translation !== '需要保留的人工编辑') throw new Error('Proxy restart lost a draft');
+  if (await projectSearch.inputValue()) throw new Error('The previous account search was retained');
+  await page.getByRole('button', { name: '折叠侧栏' }).click();
+  if (await page.locator('.sidebar-continue').isVisible()) throw new Error('The invalid session left the previous workspace available');
+  await page.getByRole('button', { name: '展开侧栏' }).click();
+  return 'Failed proxy recovery preserves saved input and closes the previous workspace.';
+}'''
+
+
 def port_open(port: int) -> bool:
     with socket.socket() as connection:
         connection.settimeout(0.5)
@@ -500,8 +748,14 @@ def main(checks: list[str] | None = None) -> int:
                 raise RuntimeError("Local UI test servers did not become ready")
             cli = [NODE, str(CLI), "--session", SESSION]
             subprocess.run([*cli, "open", f"http://127.0.0.1:{FIXTURE_PORT}"], cwd=ROOT, check=True)
+            subprocess.run([*cli, "resize", "1600", "960"], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
             subprocess.run([*cli, "snapshot"], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
-            for check in checks if checks is not None else [UI_CHECK, SAVE_NEXT_CHECK, GROUP_CONTEXT_CHECK, SUGGESTION_NAVIGATION_CHECK, SINGLE_CONTEXT_CHECK]:
+            for check in checks if checks is not None else [
+                UI_CHECK, SAVE_NEXT_CHECK, GROUP_CONTEXT_CHECK, SUGGESTION_NAVIGATION_CHECK,
+                SINGLE_CONTEXT_CHECK, PREFILL_CLOSE_CHECK, EDITOR_INPUT_CHECK, PROJECT_SECTIONS_CHECK, PROXY_CHANGE_CHECK,
+            ]:
+                name = next((key for key, value in globals().items() if key.endswith("_CHECK") and value == check), "custom")
+                print(f"Running {name}", flush=True)
                 check = check.replace("127.0.0.1:3001", f"127.0.0.1:{FIXTURE_PORT}")
                 subprocess.run([*cli, "run-code", " ".join(check.splitlines())], cwd=ROOT, check=True)
             print("Browser UI regression passed.")

@@ -15,14 +15,20 @@ use std::{
     sync::{Arc, atomic::{AtomicU64, Ordering}},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::{Mutex, RwLock, Semaphore};
+use tokio::sync::{Mutex, RwLock, Semaphore, SemaphorePermit};
 use tokio::io::AsyncWriteExt;
+
+mod drafts;
+use drafts::DraftStore;
 
 type AppResult = Result<Json<Value>, ApiError>;
 type DraftMap = BTreeMap<String, Value>;
 
 #[derive(Clone, Default, Deserialize)]
 struct Credentials {
+    // Assigned locally when the credentials are installed, never by an RPC caller.
+    #[serde(skip)]
+    epoch: u64,
     #[serde(default)]
     token: String,
     #[serde(default)]
@@ -37,6 +43,23 @@ fn default_project() -> u64 {
 struct CachedSuggestion {
     at: Instant,
     data: Value,
+}
+#[derive(Default)]
+struct SuggestionCache {
+    revision: u64,
+    entries: BTreeMap<(u64, u64, u64), CachedSuggestion>,
+}
+impl SuggestionCache {
+    fn clear(&mut self) {
+        self.revision += 1;
+        self.entries.clear();
+    }
+
+    fn get(&self, key: &(u64, u64, u64)) -> Option<Value> {
+        self.entries.get(key)
+            .filter(|entry| entry.at.elapsed() < Duration::from_secs(30))
+            .map(|entry| entry.data.clone())
+    }
 }
 struct McpOperation {
     policy_version: u64,
@@ -55,9 +78,8 @@ struct AppState {
     mcp_operations: Mutex<BTreeMap<String, McpOperation>>,
     save_gate: Mutex<()>,
     remote_gate: Semaphore,
-    drafts: Mutex<DraftMap>,
-    draft_path: PathBuf,
-    suggestions: Mutex<BTreeMap<String, CachedSuggestion>>,
+    drafts: DraftStore,
+    suggestions: Mutex<SuggestionCache>,
     suggestion_gate: Mutex<()>,
 }
 
@@ -154,6 +176,12 @@ fn stage(value: &Value) -> Result<i64, ApiError> {
         Err(ApiError::invalid("无效的词条状态"))
     }
 }
+fn submission_stage(value: &Value) -> Result<i64, ApiError> {
+    match stage(value)? {
+        9 | -1 => Err(ApiError::invalid("提交译文不能锁定或隐藏词条")),
+        value => Ok(value),
+    }
+}
 fn translation(value: &Value) -> Result<String, ApiError> {
     let text = value
         .get("translation")
@@ -163,6 +191,14 @@ fn translation(value: &Value) -> Result<String, ApiError> {
         return Err(ApiError::invalid("译文过长"));
     }
     Ok(text.to_owned())
+}
+fn draft_value(payload: &Value) -> Result<Value, ApiError> {
+    let translation = translation(payload)?;
+    let mut draft = json!({"translation":translation,"stage":stage(payload)?,"updatedAt":payload.get("updatedAt")});
+    if translation.trim().is_empty() && payload.get("intentionalEmpty").and_then(Value::as_bool) == Some(true) {
+        draft["intentionalEmpty"] = Value::Bool(true);
+    }
+    Ok(draft)
 }
 
 fn check_connection_epoch(state: &AppState, epoch: u64) -> Result<(), ApiError> {
@@ -221,38 +257,49 @@ async fn draft_batch(state: &AppState, project: u64, payload: &Value) -> AppResu
     let items = batch_items(payload)?;
     let active_account = state.active_account_id.read().await;
     if *active_account != Some(account) { return Err(ApiError::new(StatusCode::FORBIDDEN, "草稿账号与当前登录账号不一致")); }
-    let mut drafts = state.drafts.lock().await;
+    let drafts = state.drafts.lock().await?;
     check_expected_epoch(state, payload)?;
-    let mut next = drafts.clone();
-    let mut results = Vec::new();
-    let mut changed = false;
+    let mut changes = Vec::with_capacity(items.len());
+    let mut results = Vec::with_capacity(items.len());
     for item in items {
         let string = id(item, "stringId")?;
         let key = format!("{account}/{project}/{string}");
         let prepared = (|| -> Result<Option<Value>, ApiError> {
             check_draft_version(&drafts, &key, item)?;
             if item.get("remove").and_then(Value::as_bool) == Some(true) { return Ok(None); }
-            Ok(Some(json!({"translation":translation(item)?,"stage":stage(item)?,"updatedAt":item.get("updatedAt")})))
+            Ok(Some(draft_value(item)?))
         })();
         match prepared {
-            Ok(Some(draft)) => { next.insert(key, draft); changed = true; results.push(json!({"stringId":string,"saved":true})); }
-            Ok(None) => { changed |= next.remove(&key).is_some(); results.push(json!({"stringId":string,"saved":true})); }
+            Ok(draft) => {
+                changes.push((key, draft));
+                results.push(json!({"stringId":string,"saved":true}));
+            }
             Err(error) => results.push(json!({"stringId":string,"saved":false,"status":error.status.as_u16(),"message":error.message})),
         }
     }
-    if changed { begin_mcp_commit(state, payload).await?; write_drafts(state, &next).await?; *drafts = next; }
+    if !changes.is_empty() {
+        begin_mcp_commit(state, payload).await?;
+        state.drafts.commit(drafts, changes).await?;
+    }
     Ok(Json(json!({"results":results})))
+}
+
+fn valid_save_target(item: &Value, project: u64, string: u64) -> bool {
+    item["id"].as_u64() == Some(string)
+        && item["project"].as_u64() == Some(project)
+        && item["original"].is_string()
+        && item["translation"].is_string()
+        && stage(item).is_ok()
 }
 
 async fn prepare_batch_save(state: &AppState, credentials: &Credentials, epoch: u64, project: u64, item: &Value, account: u64) -> Result<Value, ApiError> {
     let string = id(item, "stringId")?;
     let translation = translation(item)?;
-    let stage = stage(item)?;
-    if ![0, 1, 2, 3, 5].contains(&stage) { return Err(ApiError::invalid("批量直存不能锁定或隐藏词条")); }
+    let stage = submission_stage(item)?;
     check_connection_epoch(state, epoch)?;
     let current = remote(state, credentials, Method::GET, &format!("/projects/{project}/strings/{string}"), &[], None).await?;
-    if current.get("id").and_then(Value::as_u64) != Some(string) {
-        return Err(ApiError::new(StatusCode::BAD_GATEWAY, "ParaTranz 返回了不匹配的词条"));
+    if !valid_save_target(&current, project, string) {
+        return Err(ApiError::new(StatusCode::BAD_GATEWAY, "ParaTranz 返回的词条不匹配或不完整，未提交"));
     }
     for (expected, field) in [("expectedUpdatedAt", "updatedAt"), ("expectedTranslation", "translation"), ("expectedStage", "stage"), ("expectedOriginal", "original")] {
         let provided = item.get(expected).ok_or_else(|| ApiError::invalid("缺少远端版本信息，请重新载入词条"))?;
@@ -263,7 +310,7 @@ async fn prepare_batch_save(state: &AppState, credentials: &Credentials, epoch: 
     if matches!(current.get("stage").and_then(Value::as_i64), Some(9 | -1)) {
         return Err(ApiError::new(StatusCode::FORBIDDEN, "已锁定或隐藏的词条不能提交"));
     }
-    let drafts = state.drafts.lock().await;
+    let drafts = state.drafts.lock().await?;
     check_draft_version(&drafts, &format!("{account}/{project}/{string}"), item)?;
     check_connection_epoch(state, epoch)?;
     Ok(json!({"id":string,"translation":translation,"stage":stage}))
@@ -294,9 +341,15 @@ async fn save_batch(state: Arc<AppState>, credentials: Credentials, epoch: u64, 
             Err(error) => results[index] = json!({"stringId":items[index]["stringId"],"saved":false,"status":error.status.as_u16(),"message":error.message}),
         }
     }
+    if accepted.is_empty() {
+        check_save_account(&state, epoch, &payload).await?;
+        return Ok(Json(json!({"results":results})));
+    }
+    // No queueing between the final account, draft and cancellation checks and dispatch.
+    let permit = remote_permit(&state).await?;
     check_save_account(&state, epoch, &payload).await?;
     {
-        let drafts = state.drafts.lock().await;
+        let drafts = state.drafts.lock().await?;
         accepted.retain(|(index, _)| {
             let string = items[*index]["stringId"].as_u64().expect("validated string id");
             if let Err(error) = check_draft_version(&drafts, &format!("{account}/{project}/{string}"), &items[*index]) {
@@ -310,7 +363,7 @@ async fn save_batch(state: Arc<AppState>, credentials: Credentials, epoch: u64, 
         let body = json!({"op":"edit","items":accepted.iter().map(|(_, body)| body.clone()).collect::<Vec<_>>()});
         begin_mcp_commit(&state, &payload).await?;
         check_connection_epoch(&state, epoch)?;
-        let response = remote(&state, &credentials, Method::PUT, &format!("/projects/{project}/strings"), &[], Some(body)).await
+        let response = remote_with_permit(&state, &credentials, Method::PUT, &format!("/projects/{project}/strings"), &[], Some(body), permit).await
             .map_err(|error| ApiError::new(error.status, format!("批量提交结果无法确认：{}。请先重新读取词条，不要直接重试", error.message)))?;
         let ids = response.as_array().ok_or_else(|| ApiError::new(StatusCode::BAD_GATEWAY, "批量提交结果格式异常，请先重新读取词条，不要直接重试"))?;
         let mut saved_ids = BTreeSet::new();
@@ -427,6 +480,11 @@ async fn authorize(
     next.run(request).await
 }
 
+async fn remote_permit(state: &AppState) -> Result<SemaphorePermit<'_>, ApiError> {
+    state.remote_gate.acquire().await
+        .map_err(|_| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "ParaTranz 请求队列已关闭"))
+}
+
 async fn remote(
     state: &AppState,
     credentials: &Credentials,
@@ -435,7 +493,20 @@ async fn remote(
     query: &[(String, String)],
     body: Option<Value>,
 ) -> Result<Value, ApiError> {
-    let _permit = state.remote_gate.acquire().await.map_err(|_| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "ParaTranz 请求队列已关闭"))?;
+    let permit = remote_permit(state).await?;
+    remote_with_permit(state, credentials, method, path, query, body, permit).await
+}
+
+async fn remote_with_permit(
+    state: &AppState,
+    credentials: &Credentials,
+    method: Method,
+    path: &str,
+    query: &[(String, String)],
+    body: Option<Value>,
+    _permit: SemaphorePermit<'_>,
+) -> Result<Value, ApiError> {
+    check_connection_epoch(state, credentials.epoch)?;
     let is_delete = method == Method::DELETE;
     let mut request = state
         .client
@@ -512,7 +583,8 @@ async fn download_artifact(
     credentials: &Credentials,
     project: u64,
 ) -> Result<Value, ApiError> {
-    let _permit = state.remote_gate.acquire().await.map_err(|_| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "ParaTranz 请求队列已关闭"))?;
+    let _permit = remote_permit(state).await?;
+    check_connection_epoch(state, credentials.epoch)?;
     let mut request = state.client.get(format!("{}/projects/{project}/artifacts/download", state.base_url));
     if !credentials.token.is_empty() {
         let token = credentials.token.trim();
@@ -569,9 +641,10 @@ async fn health() -> Json<Value> {
 
 async fn connect(
     State(state): State<Arc<AppState>>,
-    Json(credentials): Json<Credentials>,
+    Json(mut credentials): Json<Credentials>,
 ) -> AppResult {
     let started_epoch = state.connection_epoch.load(Ordering::SeqCst);
+    credentials.epoch = started_epoch;
     if credentials.project_id > i32::MAX as u64
         || credentials.token.len() > 16384
         || credentials.cookie.len() > 16384
@@ -620,16 +693,17 @@ async fn connect(
         return Err(ApiError::new(StatusCode::CONFLICT, "连接已变更，此次登录结果已失效"));
     }
     *state.active_account_id.write().await = user.get("id").and_then(Value::as_u64);
-    *current_credentials = Some(credentials);
     let epoch = state.connection_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+    credentials.epoch = epoch;
+    *current_credentials = Some(credentials);
     drop(current_credentials);
     state.suggestions.lock().await.clear();
     Ok(Json(json!({"authenticated":true,"mode":mode,"user":user,"connectionEpoch":epoch})))
 }
 
 async fn disconnect(State(state): State<Arc<AppState>>) -> AppResult {
-    state.connection_epoch.fetch_add(1, Ordering::SeqCst);
     let mut credentials = state.credentials.write().await;
+    state.connection_epoch.fetch_add(1, Ordering::SeqCst);
     *credentials = None;
     *state.active_account_id.write().await = None;
     drop(credentials);
@@ -653,7 +727,7 @@ async fn presence_connection(State(state): State<Arc<AppState>>, Json(payload): 
     let user = account.get("user").unwrap_or(&account);
     let uid = user.get("id").and_then(Value::as_u64)
         .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "无法获取当前用户"))?;
-    let web_credentials = Credentials { token: String::new(), cookie: cookie.to_owned(), project_id: credentials.project_id };
+    let web_credentials = Credentials { token: String::new(), cookie: cookie.to_owned(), ..credentials };
     let web_account = remote(&state, &web_credentials, Method::GET, "/account", &[], None).await?;
     let web_user = web_account.get("user").unwrap_or(&web_account);
     if web_user.get("id").and_then(Value::as_u64) != Some(uid) {
@@ -662,56 +736,26 @@ async fn presence_connection(State(state): State<Arc<AppState>>, Json(payload): 
     Ok(Json(json!({"userId":uid,"headers":{"Cookie":cookie}})))
 }
 
-async fn write_drafts(state: &AppState, drafts: &DraftMap) -> Result<(), ApiError> {
-    if let Some(parent) = state.draft_path.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "无法创建草稿目录"))?;
-    }
-    let bytes = serde_json::to_vec(drafts)
-        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "草稿序列化失败"))?;
-    let temp = state.draft_path.with_extension("tmp");
-    tokio::fs::write(&temp, bytes)
-        .await
-        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "无法写入本地草稿"))?;
-    // Windows rename cannot overwrite an existing file. A backup preserves the previous snapshot.
-    let backup = state.draft_path.with_extension("bak");
-    if state.draft_path.exists() {
-        let _ = tokio::fs::remove_file(&backup).await;
-        tokio::fs::rename(&state.draft_path, &backup)
-            .await
-            .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "无法备份本地草稿"))?;
-    }
-    if tokio::fs::rename(&temp, &state.draft_path).await.is_err() {
-        if backup.exists() {
-            let _ = tokio::fs::rename(backup, &state.draft_path).await;
-        }
-        return Err(ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "保存本地草稿失败",
-        ));
-    }
-    Ok(())
-}
-
 async fn cached_suggestions(
     state: &AppState,
     credentials: &Credentials,
     project: u64,
     string: u64,
 ) -> Result<Value, ApiError> {
-    let key = format!("{project}/{string}");
-    // One global gate enforces ParaTranz's documented serial-call rule, even across windows.
-    let _gate = state.suggestion_gate.lock().await;
-    if let Some(cached) = state
-        .suggestions
-        .lock()
-        .await
-        .get(&key)
-        .filter(|c| c.at.elapsed() < Duration::from_secs(30))
+    let key = (credentials.epoch, project, string);
     {
-        return Ok(cached.data.clone());
+        let cache = state.suggestions.lock().await;
+        check_connection_epoch(state, credentials.epoch)?;
+        if let Some(data) = cache.get(&key) { return Ok(data); }
     }
+    // Only upstream misses need to wait for the serial ParaTranz endpoint.
+    let _gate = state.suggestion_gate.lock().await;
+    let revision = {
+        let cache = state.suggestions.lock().await;
+        check_connection_epoch(state, credentials.epoch)?;
+        if let Some(data) = cache.get(&key) { return Ok(data); }
+        cache.revision
+    };
     let data = remote(
         state,
         credentials,
@@ -722,8 +766,11 @@ async fn cached_suggestions(
     )
     .await?;
     let mut cache = state.suggestions.lock().await;
-    cache.retain(|_, item| item.at.elapsed() < Duration::from_secs(30));
-    cache.insert(
+    check_connection_epoch(state, credentials.epoch)?;
+    // An intervening save invalidated even in-flight suggestion data.
+    if cache.revision != revision { return Ok(data); }
+    cache.entries.retain(|_, item| item.at.elapsed() < Duration::from_secs(30));
+    cache.entries.insert(
         key,
         CachedSuggestion {
             at: Instant::now(),
@@ -754,49 +801,67 @@ async fn rpc(
     }
     if action == "drafts" {
         let account = id(&payload, "accountId")?;
-        if *state.active_account_id.read().await != Some(account) { return Err(ApiError::new(StatusCode::FORBIDDEN, "草稿账号与当前登录账号不一致")); }
-        let prefix = format!("{account}/");
-        let drafts = state.drafts.lock().await;
+        let active_account = state.active_account_id.read().await;
+        if *active_account != Some(account) { return Err(ApiError::new(StatusCode::FORBIDDEN, "草稿账号与当前登录账号不一致")); }
+        check_expected_epoch(&state, &payload)?;
+        let drafts = state.drafts.lock().await?;
         if let Some(ids) = payload.get("stringIds") {
             let project = id(&payload, "projectId")?;
             let ids = ids.as_array().filter(|ids| !ids.is_empty() && ids.len() <= 25)
                 .ok_or_else(|| ApiError::invalid("草稿批量读取需包含 1 到 25 个词条"))?;
-            let mut visible = DraftMap::new();
+            let mut visible = serde_json::Map::new();
             for value in ids {
                 let string = id(&json!({"stringId": value}), "stringId")?;
                 let key = format!("{project}/{string}");
                 if let Some(draft) = drafts.get(&format!("{account}/{key}")) { visible.insert(key, draft.clone()); }
             }
-            return Ok(Json(json!(visible)));
+            return Ok(Json(Value::Object(visible)));
         }
-        let visible: DraftMap = drafts.iter().filter_map(|(key, value)|
-            key.strip_prefix(&prefix).and_then(|rest| (rest.matches('/').count() == 1).then(|| (rest.to_owned(), value.clone())))
-        ).collect();
-        return Ok(Json(json!(visible)));
+        let account_prefix = format!("{account}/");
+        let prefix = if payload.get("projectId").is_some() {
+            let project = id(&payload, "projectId")?;
+            format!("{account_prefix}{project}/")
+        } else {
+            account_prefix.clone()
+        };
+        let visible = drafts.range(prefix.clone()..)
+            .take_while(|(key, _)| key.starts_with(&prefix))
+            .filter_map(|(key, value)| {
+                let rest = &key[account_prefix.len()..];
+                (rest.matches('/').count() == 1).then(|| (rest.to_owned(), value.clone()))
+            }).collect();
+        return Ok(Json(Value::Object(visible)));
     }
     if action == "legacyDrafts" {
         let account = id(&payload, "accountId")?;
-        if *state.active_account_id.read().await != Some(account) { return Err(ApiError::new(StatusCode::FORBIDDEN, "草稿账号与当前登录账号不一致")); }
+        let active_account = state.active_account_id.read().await;
+        if *active_account != Some(account) { return Err(ApiError::new(StatusCode::FORBIDDEN, "草稿账号与当前登录账号不一致")); }
+        check_expected_epoch(&state, &payload)?;
         let project = id(&payload, "projectId")?;
         let prefix = format!("{project}/");
-        let drafts = state.drafts.lock().await;
-        let count = drafts.keys().filter(|key| key.starts_with(&prefix) && key.matches('/').count() == 1 && !drafts.contains_key(&format!("{account}/{key}"))).count();
-        return Ok(Json(json!({"count":count})));
+        let drafts = state.drafts.lock().await?;
+        let count = drafts.range(prefix.clone()..)
+            .take_while(|(key, _)| key.starts_with(&prefix))
+            .filter(|(key, _)| key.matches('/').count() == 1 && !drafts.contains_key(&format!("{account}/{key}")))
+            .count();
+        return Ok(Json(json!({"count":count, "recovery":state.drafts.recovery})));
     }
     if action == "claimLegacyDrafts" {
         let account = id(&payload, "accountId")?;
-        if *state.active_account_id.read().await != Some(account) { return Err(ApiError::new(StatusCode::FORBIDDEN, "草稿账号与当前登录账号不一致")); }
+        let active_account = state.active_account_id.read().await;
+        if *active_account != Some(account) { return Err(ApiError::new(StatusCode::FORBIDDEN, "草稿账号与当前登录账号不一致")); }
+        check_expected_epoch(&state, &payload)?;
         let project = id(&payload, "projectId")?;
         let prefix = format!("{project}/");
-        let mut drafts = state.drafts.lock().await;
-        let mut next = drafts.clone();
-        let mut imported = 0;
-        for (key, value) in drafts.iter().filter(|(key, _)| key.starts_with(&prefix) && key.matches('/').count() == 1) {
+        let drafts = state.drafts.lock().await?;
+        let mut changes = Vec::new();
+        for (key, value) in drafts.range(prefix.clone()..).take_while(|(key, _)| key.starts_with(&prefix)) {
+            if key.matches('/').count() != 1 { continue; }
             let scoped = format!("{account}/{key}");
-            if !next.contains_key(&scoped) { next.insert(scoped, value.clone()); imported += 1; }
+            if !drafts.contains_key(&scoped) { changes.push((scoped, Some(value.clone()))); }
         }
-        write_drafts(&state, &next).await?;
-        *drafts = next;
+        let imported = changes.len();
+        state.drafts.commit(drafts, changes).await?;
         return Ok(Json(json!({"imported":imported})));
     }
     let project = if action == "projects" { 0 } else { id(&payload, "projectId")? };
@@ -806,20 +871,19 @@ async fn rpc(
     if action == "draft" {
         let string = id(&payload, "stringId")?;
         let account = id(&payload, "accountId")?;
-        if *state.active_account_id.read().await != Some(account) { return Err(ApiError::new(StatusCode::FORBIDDEN, "草稿账号与当前登录账号不一致")); }
+        let active_account = state.active_account_id.read().await;
+        if *active_account != Some(account) { return Err(ApiError::new(StatusCode::FORBIDDEN, "草稿账号与当前登录账号不一致")); }
         let key = format!("{account}/{project}/{string}");
-        let mut drafts = state.drafts.lock().await;
+        let drafts = state.drafts.lock().await?;
         check_expected_epoch(&state, &payload)?;
         check_draft_version(&drafts, &key, &payload)?;
-        let mut next = drafts.clone();
-        if payload.get("remove").and_then(Value::as_bool) == Some(true) {
-            next.remove(&key);
+        let draft = if payload.get("remove").and_then(Value::as_bool) == Some(true) {
+            None
         } else {
-            next.insert(key, json!({"translation":translation(&payload)?,"stage":stage(&payload)?,"updatedAt":payload.get("updatedAt")}));
-        }
+            Some(draft_value(&payload)?)
+        };
         begin_mcp_commit(&state, &payload).await?;
-        write_drafts(&state, &next).await?;
-        *drafts = next;
+        state.drafts.commit(drafts, vec![(key, draft)]).await?;
         return Ok(Json(json!({"saved":true})));
     }
     let guard = state.credentials.read().await;
@@ -849,18 +913,33 @@ async fn rpc(
             let desc = payload.get("desc").and_then(Value::as_str).unwrap_or("");
             if name.is_empty() || name.len() > 500 || desc.len() > 50000 { return Err(ApiError::invalid("项目名称或说明长度无效")); }
             let existing = remote(&state, &credentials, Method::GET, &project_path, &[], None).await?;
-            if existing.get("name").and_then(Value::as_str) != payload.get("expectedName").and_then(Value::as_str) || existing.get("desc").and_then(Value::as_str).unwrap_or("") != payload.get("expectedDesc").and_then(Value::as_str).unwrap_or("") {
+            if existing["id"].as_u64() != Some(project) || !existing["name"].is_string() {
+                return Err(ApiError::new(StatusCode::BAD_GATEWAY, "无法核对目标项目，未保存修改"));
+            }
+            if existing["name"] != payload["expectedName"] || existing.get("desc").and_then(Value::as_str).unwrap_or("") != payload.get("expectedDesc").and_then(Value::as_str).unwrap_or("") {
                 return Err(ApiError::new(StatusCode::CONFLICT, "项目资料已被修改，请刷新后重试"));
             }
-            remote(&state, &credentials, Method::PUT, &project_path, &[], Some(json!({"name":name,"desc":desc}))).await?
+            let saved = remote(&state, &credentials, Method::PUT, &project_path, &[], Some(json!({"name":name,"desc":desc}))).await?;
+            // A successful write can have no response body. Read back once so
+            // the editor can confirm it without submitting the change twice.
+            if saved.is_null() {
+                remote(&state, &credentials, Method::GET, &project_path, &[], None).await?
+            } else { saved }
         }
         "renameFile" => {
             let name = payload.get("name").and_then(Value::as_str).unwrap_or("").trim();
             if name.is_empty() || name.len() > 1000 || name.starts_with('/') || name.contains('\\') || name.chars().any(char::is_control) || name.split('/').any(|part| part.is_empty() || part == "." || part == "..") { return Err(ApiError::invalid("请填写有效的完整文件路径，使用 / 分隔目录")); }
-            let path = format!("{project_path}/files/{}", id(&payload, "fileId")?);
+            let file = id(&payload, "fileId")?;
+            let path = format!("{project_path}/files/{file}");
             let existing = remote(&state, &credentials, Method::GET, &path, &[], None).await?;
-            if existing.get("name").and_then(Value::as_str) != payload.get("expectedName").and_then(Value::as_str) { return Err(ApiError::new(StatusCode::CONFLICT, "文件已被重命名，请刷新后重试")); }
-            remote(&state, &credentials, Method::PUT, &path, &[], Some(json!({"name":name}))).await?
+            if existing["id"].as_u64() != Some(file) || existing["project"].as_u64() != Some(project) || !existing["name"].is_string() {
+                return Err(ApiError::new(StatusCode::BAD_GATEWAY, "无法核对目标文件，未保存修改"));
+            }
+            if existing["name"] != payload["expectedName"] { return Err(ApiError::new(StatusCode::CONFLICT, "文件已被重命名，请刷新后重试")); }
+            let saved = remote(&state, &credentials, Method::PUT, &path, &[], Some(json!({"name":name}))).await?;
+            if saved.is_null() {
+                remote(&state, &credentials, Method::GET, &path, &[], None).await?
+            } else { saved }
         }
         "files" => {
             remote(
@@ -1021,7 +1100,7 @@ async fn rpc(
         }
         "userSearch" => {
             let term = payload.get("query").and_then(Value::as_str).unwrap_or("").trim();
-            if term.len() < 1 || term.len() > 100 {
+            if term.is_empty() || term.chars().nth(100).is_some() {
                 return Err(ApiError::invalid("请输入 1 到 100 个字符的用户名或昵称"));
             }
             remote(
@@ -1238,9 +1317,12 @@ async fn rpc(
             let _save = state.save_gate.lock().await;
             check_save_account(&state, epoch, &payload).await?;
             let string = id(&payload, "stringId")?;
+            let body = json!({"translation":translation(&payload)?,"stage":submission_stage(&payload)?});
             let target = format!("{project_path}/strings/{string}");
             let current = remote(&state, &credentials, Method::GET, &target, &[], None).await?;
-            if current.get("id").and_then(Value::as_u64) != Some(string) { return Err(ApiError::new(StatusCode::BAD_GATEWAY, "ParaTranz 返回了不匹配的词条，未提交")); }
+            if !valid_save_target(&current, project, string) {
+                return Err(ApiError::new(StatusCode::BAD_GATEWAY, "ParaTranz 返回的词条不匹配或不完整，未提交"));
+            }
             let mut overwrote_conflict = false;
             for (expected, field) in [
                 ("expectedUpdatedAt", "updatedAt"),
@@ -1256,23 +1338,28 @@ async fn rpc(
             if payload.get("rejectConflict").and_then(Value::as_bool) == Some(true) && overwrote_conflict {
                 return Err(ApiError::new(StatusCode::CONFLICT, "ParaTranz 词条已被修改，请重新读取并确认后再提交"));
             }
-            let body = json!({"translation":translation(&payload)?,"stage":stage(&payload)?});
+            if matches!(current.get("stage").and_then(Value::as_i64), Some(9 | -1)) {
+                return Err(ApiError::new(StatusCode::FORBIDDEN, "已锁定或隐藏的词条不能提交"));
+            }
+            let permit = remote_permit(&state).await?;
             check_save_account(&state, epoch, &payload).await?;
             if payload.get("expectedDraftUpdatedAt").is_some() {
                 let account = id(&payload, "expectedUserId")?;
-                let drafts = state.drafts.lock().await;
+                let drafts = state.drafts.lock().await?;
                 check_draft_version(&drafts, &format!("{account}/{project}/{string}"), &payload)?;
             }
             begin_mcp_commit(&state, &payload).await?;
             check_connection_epoch(&state, epoch)?;
-            let saved = remote(&state, &credentials, Method::PUT, &target, &[], Some(body)).await?;
+            let saved = remote_with_permit(&state, &credentials, Method::PUT, &target, &[], Some(body), permit).await?;
             state.suggestions.lock().await.clear();
             let mut saved = if saved.is_null() {
                 remote(&state, &credentials, Method::GET, &target, &[], None).await?
             } else {
                 saved
             };
-            if saved.get("id").and_then(Value::as_u64) != Some(string) { return Err(ApiError::new(StatusCode::BAD_GATEWAY, "提交后词条 ID 无法确认，请重新读取，不要直接重试")); }
+            if !valid_save_target(&saved, project, string) {
+                return Err(ApiError::new(StatusCode::BAD_GATEWAY, "提交后词条内容无法确认，请重新读取，不要直接重试"));
+            }
             if let Some(item) = saved.as_object_mut() {
                 item.insert("overwroteConflict".into(), Value::Bool(overwrote_conflict));
             }
@@ -1304,26 +1391,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let data_dir =
         PathBuf::from(std::env::var("SCKIT_DATA_DIR").unwrap_or_else(|_| "local-data".into()));
-    let draft_path = data_dir.join("drafts.json");
-    let drafts = tokio::fs::read(&draft_path)
-        .await
-        .ok()
-        .and_then(|v| serde_json::from_slice(&v).ok())
-        .or_else(|| {
-            std::fs::read(draft_path.with_extension("bak"))
-                .ok()
-                .and_then(|v| serde_json::from_slice(&v).ok())
-        })
-        .unwrap_or_default();
+    let drafts = DraftStore::open(data_dir.join("drafts.json"));
     let mut builder = Client::builder()
         .timeout(Duration::from_secs(45))
         .connect_timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none())
         .user_agent(format!("Pulsar/{}", env!("CARGO_PKG_VERSION")));
-    if let Ok(proxy) = std::env::var("SCKIT_PROXY") {
-        if !proxy.is_empty() {
-            builder = builder.proxy(reqwest::Proxy::all(proxy)?);
-        }
+    if let Some(proxy) = std::env::var("SCKIT_PROXY").ok().filter(|v| !v.is_empty()) {
+        builder = builder.proxy(reqwest::Proxy::all(proxy)?);
     }
     let state = Arc::new(AppState {
         client: builder.build()?,
@@ -1336,9 +1411,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         mcp_operations: Mutex::new(BTreeMap::new()),
         save_gate: Mutex::new(()),
         remote_gate: Semaphore::new(4),
-        drafts: Mutex::new(drafts),
-        draft_path,
-        suggestions: Mutex::new(BTreeMap::new()),
+        drafts,
+        suggestions: Mutex::new(SuggestionCache::default()),
         suggestion_gate: Mutex::new(()),
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;

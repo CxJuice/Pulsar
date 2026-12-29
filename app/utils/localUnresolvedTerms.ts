@@ -1,6 +1,10 @@
 import type { CommunityTranslationCandidate, LocalUnresolvedTerm, Term } from '~/types/editor'
-import { highlightTerms } from '~/utils/termHighlights'
+import { createTermHighlighter, foldTermText } from '~/utils/termHighlights'
 import { toEditorText } from '~/utils/translationText'
+
+export function isCommunityProject(projectId: number) {
+  return projectId === 8340
+}
 
 function storageKey(projectId: number | string) {
   return `sckit-local-unresolved-terms:${String(projectId)}`
@@ -64,12 +68,21 @@ export function mergeLocalUnresolvedTerms(projectId: number | string, incoming: 
   return merged
 }
 
-export function matchLocalUnresolvedTerms(text: string, entries: LocalUnresolvedTerm[]): LocalUnresolvedTerm[] {
+export function localTermCandidates(text: string, entries: LocalUnresolvedTerm[]): LocalUnresolvedTerm[] {
   if (!text || !entries.length) return []
-  const terms: Term[] = entries.map((entry, index) => ({ id: index + 1, term: entry.source.trim(), translation: '', caseSensitive: false }))
+  const folded = foldTermText(text)
+  if (folded === undefined) return entries
+  return entries.filter(entry => folded.includes(entry.source.trim().toLocaleLowerCase()))
+}
+
+export function matchLocalUnresolvedTerms(text: string, entries: LocalUnresolvedTerm[]): LocalUnresolvedTerm[] {
+  const candidates = localTermCandidates(text, entries)
+  if (!candidates.length) return []
+  const terms: Term[] = candidates.map((entry, index) => ({ id: index + 1, term: entry.source.trim(), translation: '', caseSensitive: false }))
+  const highlight = createTermHighlighter(terms)
   const matchedIds = new Set<number>()
   const collect = (plainText: string) => {
-    for (const part of highlightTerms(toEditorText(plainText), terms)) {
+    for (const part of highlight(toEditorText(plainText))) {
       for (const term of part.terms || []) matchedIds.add(term.id)
     }
   }
@@ -80,5 +93,5 @@ export function matchLocalUnresolvedTerms(text: string, entries: LocalUnresolved
     start = match.index! + match[0].length
   }
   if (start < text.length) collect(text.slice(start))
-  return entries.filter((_, index) => matchedIds.has(index + 1))
+  return candidates.filter((_, index) => matchedIds.has(index + 1))
 }

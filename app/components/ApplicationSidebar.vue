@@ -5,6 +5,10 @@ import type { UnwrapNestedRefs } from 'vue'
 import { fileCompletionPercent } from '~/utils/fileSort'
 const props = defineProps<{ editor: UnwrapNestedRefs<ReturnType<typeof useEditor>>; navigation: WorkspaceNavigation }>()
 const route = useRoute()
+// ProjectManager already announces the navigation error in its main region.
+const managerVisible = computed(() => (route.path === '/' || route.path === '/project-section/overview') &&
+  props.navigation.guideReady && !props.navigation.showGuide && !props.editor.initializing &&
+  props.editor.connected && props.editor.sessionInfo.authenticated)
 const scroll = ref<HTMLElement>()
 const positions = new Map<number, number>()
 const projectSections = [
@@ -66,7 +70,7 @@ async function openProjectSection(section: typeof projectSections[number]) {
         <label class="sidebar-search"><Search :size="14" /><input v-model="navigation.fileSearch" placeholder="搜索文件名或目录" aria-label="搜索侧栏文件" /></label>
         <div class="sidebar-file-groups"><MotionFolder v-for="[folder, entries] in navigation.fileGroups" :key="folder" :open="navigation.folderOpen(folder)" :title="navigation.fileSearch.trim() ? '搜索结果保持展开' : `${navigation.folderOpen(folder) ? '收起' : '展开'} ${folder || '项目根目录'}`" @toggle="navigation.toggleFolder(folder)"><template #heading><ChevronRight :size="14" class="folder-chevron" :class="{ expanded: navigation.folderOpen(folder) }" /><FolderOpen v-if="navigation.folderOpen(folder)" :size="15" /><FolderClosed v-else :size="15" /><span>{{ folder || '项目根目录' }}</span><small>{{ entries.length }}</small></template><p v-if="!entries.length" class="sidebar-empty">根目录暂无文件</p><button v-for="file in entries" :key="file.id" class="sidebar-tree-file" :class="{ active: editor.workspaceReady && navigation.browse.id === editor.project.id && file.id === editor.fileId }" :aria-current="editor.workspaceReady && navigation.browse.id === editor.project.id && file.id === editor.fileId ? 'page' : undefined" :disabled="navigation.blocked" :title="file.name" @click="navigation.chooseFile(file)"><FileText :size="15" /><span>{{ file.name.slice(file.name.lastIndexOf('/') + 1) }}</span><small v-if="editor.workspaceReady && navigation.browse.id === editor.project.id && file.id === editor.fileId">当前</small><small class="sidebar-file-completion" :title="`完成度 ${fileCompletionPercent(file)}% · 已翻译 ${file.translated} / ${file.total} 条`">{{ fileCompletionPercent(file) }}%</small></button></MotionFolder></div>
       </section>
-      <p v-if="navigation.error" class="sidebar-message error" role="alert">{{ navigation.error }}</p>
+      <p v-if="navigation.error && !managerVisible" class="sidebar-message error" role="alert">{{ navigation.error }}</p>
     </div></Transition>
     <div class="application-sidebar-bottom">
       <button class="sidebar-settings" :class="{ active: route.path === '/settings' }" :aria-current="route.path === '/settings' ? 'page' : undefined" :disabled="navigation.blocked" aria-label="设置" title="设置" @click="navigation.goSettings"><Settings :size="18" /><span v-show="!navigation.collapsed">设置</span></button>

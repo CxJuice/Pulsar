@@ -74,13 +74,20 @@ const userMatches = ref<Row[]>([]), userSearchBusy = ref(false), selectedMemberU
 const selectedTaskFile = ref(''), taskFileMode = ref(1)
 const form = reactive({ title: '', content: '', category: 'announcement', bumped: false, internal: false, deadline: '', translate: '', check: '', review: '', term: '', translation: '', pos: '', note: '', variants: '', caseSensitive: false, permission: 1, memberNote: '', reason: '' })
 let requestSequence = 0, detailSequence = 0, memberSearchTimer: ReturnType<typeof setTimeout> | undefined, termCatalogProjectId = 0
+let memberSearchSequence = 0
+let active = false, pendingLoad = true
+const writing = computed(() => !!actionBusy.value || formBusy.value || fileSaving.value || projectSettingsBusy.value)
+watch(writing, saving => { navigation.saving = saving }, { flush: 'sync' })
+onBeforeRouteLeave(() => !writing.value)
+onBeforeRouteUpdate(() => !writing.value)
 
 const sectionTitle = computed(() => config.value?.title || '项目栏目')
-const rowList = computed(() => rowsFrom(payload.value))
+const rowList = computed(() => rowsFrom(sectionId.value === 'files' ? navigation.files : payload.value))
+const searchableRows = computed(() => rowList.value.map(row => JSON.stringify(row).toLocaleLowerCase()))
 const matchedRows = computed(() => {
   const query = search.value.trim().toLocaleLowerCase()
-  return rowList.value.filter(row => {
-    if (query && !JSON.stringify(row).toLocaleLowerCase().includes(query)) return false
+  return rowList.value.filter((row, index) => {
+    if (query && !searchableRows.value[index]?.includes(query)) return false
     if (sectionId.value === 'tasks' && taskStatusFilter.value !== 'all' && Number(rawField(row, ['status'])) !== Number(taskStatusFilter.value)) return false
     if (sectionId.value === 'members' && memberRoleFilter.value !== 'all' && Number(rawField(row, ['permission'])) !== Number(memberRoleFilter.value)) return false
     return true
@@ -89,7 +96,8 @@ const matchedRows = computed(() => {
 const orderedRows = computed(() => sectionId.value === 'leaderboard'
   ? [...matchedRows.value].sort((left, right) => leaderboardContribution(right) - leaderboardContribution(left))
   : matchedRows.value)
-const visibleRows = computed(() => ['terms', 'leaderboard'].includes(sectionId.value)
+const localPaging = computed(() => ['terms', 'leaderboard'].includes(sectionId.value))
+const visibleRows = computed(() => localPaging.value
   ? orderedRows.value.slice((page.value - 1) * pageSize, page.value * pageSize)
   : orderedRows.value)
 const groupedFiles = computed(() => fileGroups(matchedRows.value))
@@ -100,7 +108,9 @@ const memberGroups = computed(() => {
   const buckets = new Map<number, Row[]>()
   for (const row of visibleRows.value) {
     const permission = numericField(row, ['permission']) ?? 0
-    buckets.set(permission, [...(buckets.get(permission) || []), row])
+    const group = buckets.get(permission)
+    if (group) group.push(row)
+    else buckets.set(permission, [row])
   }
   const knownGroups = memberRoleOrder
     .map(group => ({ ...group, rows: buckets.get(group.permission) || [] }))
@@ -118,14 +128,18 @@ const memberGroups = computed(() => {
 })
 const activeTasks = computed(() => visibleRows.value.filter(row => Number(rawField(row, ['status'])) !== 1))
 const finishedTasks = computed(() => visibleRows.value.filter(row => Number(rawField(row, ['status'])) === 1))
-const topLeaderboardScore = computed(() => Math.max(1, ...(sectionId.value === 'leaderboard' ? matchedRows.value : visibleRows.value).map(leaderboardContribution)))
+const topLeaderboardScore = computed(() => matchedRows.value.reduce((best, row) => Math.max(best, leaderboardContribution(row)), 1))
 const latestArtifact = computed(() => visibleRows.value[0] || null)
 const projectPermission = computed(() => permissionLabel(currentPermission.value))
 const currentPermission = computed(() => navigation.browse.permission || navigation.projects.find(project => project.id === navigation.browse.id)?.permission || 0)
 const canManage = computed(() => currentPermission.value >= 3)
-const totalCount = computed(() => sectionId.value === 'terms' ? matchedRows.value.length : numericField(payload.value, ['rowCount', 'total', 'totalCount', 'count', 'pagination.total']) ?? rowList.value.length)
-const pageCount = computed(() => Math.max(1, numericField(payload.value, ['pageCount', 'pages', 'pagination.pageCount']) ?? Math.ceil(totalCount.value / pageSize)))
-const canGoNext = computed(() => page.value < pageCount.value || (!numericField(payload.value, ['pageCount', 'pages']) && rowList.value.length >= pageSize))
+const remoteCount = computed(() => numericField(payload.value, ['rowCount', 'total', 'totalCount', 'count', 'pagination.total']))
+const remotePages = computed(() => numericField(payload.value, ['pageCount', 'pages', 'pagination.pageCount']))
+const totalCount = computed(() => localPaging.value ? matchedRows.value.length : remoteCount.value ?? rowList.value.length)
+const pageCount = computed(() => Math.max(1, (!localPaging.value ? remotePages.value : undefined) ?? Math.ceil(totalCount.value / pageSize)))
+const canGoNext = computed(() => page.value < pageCount.value || (!localPaging.value && remotePages.value == null && remoteCount.value == null && rowList.value.length >= pageSize))
+watch(search, () => { if (localPaging.value) page.value = 1 })
+watch(pageCount, count => { if (localPaging.value && page.value > count) page.value = count })
 const detailTitle = computed(() => activeRow.value ? fieldValue(detail.value || activeRow.value, titleFields.value) : '')
 const titleFields = computed(() => sectionId.value === 'terms' ? ['term'] : sectionId.value === 'files' ? ['name'] : ['title', 'name', 'term', 'user.nickname', 'user.username', 'nickname', 'username'])
 const detailFiles = computed(() => rowsFrom(detail.value?.taskFiles || detail.value?.files))
@@ -176,10 +190,11 @@ function fieldValue(value: unknown, paths: string[]): string {
   return String(raw)
 }
 function recordId(row: Row) { return numericField(row, ['id', 'tid', 'file.id']) }
+const dateFormat = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' })
 function displayDate(value: unknown) {
   if (typeof value !== 'string' || !value) return '—'
   const date = new Date(value)
-  return Number.isNaN(date.getTime()) ? value : new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' }).format(date)
+  return Number.isNaN(date.getTime()) ? value : dateFormat.format(date)
 }
 function statusText(section: string, value: unknown) {
   if (section === 'tasks') return Number(value) === 1 ? '已完成' : '进行中'
@@ -270,17 +285,12 @@ function beginFileEdit(row: Row) {
 }
 function cancelFileEdit() { if (!fileSaving.value) fileEditTarget.value = null }
 async function saveFileEdit() {
-  const file = fileEditTarget.value, name = fileEditName.value.trim(), projectId = navigation.browse.id
+  const file = fileEditTarget.value, name = fileEditName.value.trim()
   if (!file || !name || fileSaving.value || !canManage.value) return
   fileSaving.value = true; error.value = ''; notice.value = ''
   try {
-    const saved = await props.editor.api<FileInfo>('renameFile', { projectId, fileId: file.id, name, expectedName: file.name })
-    navigation.files = navigation.files.map(entry => entry.id === saved.id ? saved : entry)
+    await navigation.renameFile(file, name)
     payload.value = navigation.files
-    if (props.editor.project.id === projectId) {
-      props.editor.files = props.editor.files.map(entry => entry.id === saved.id ? saved : entry)
-      if (props.editor.fileId === saved.id) props.editor.file = saved
-    }
     fileEditTarget.value = null; notice.value = '修改已保存至 ParaTranz'
   } catch (reason) { error.value = (reason as Error).message || '文件修改失败' }
   finally { fileSaving.value = false }
@@ -290,7 +300,7 @@ function openFileInParaTranz(row: Row) {
   if (file && props.editor.desktop) void window.scKit?.openExternal(`https://paratranz.cn/projects/${navigation.browse.id}/strings?file=${file.id}`)
 }
 async function refreshSection() {
-  if (sectionId.value !== 'files') { await load(); return }
+  if (sectionId.value !== 'files') { await load(true); return }
   await navigation.inspectProject(navigation.browse.id, true)
   payload.value = navigation.files
   error.value = navigation.error
@@ -340,6 +350,8 @@ function taskProgress(row: Row) {
 function permissionLabel(value: unknown) { return statusText('members', value) }
 function rowKey(row: Row, index: number) { return String(recordId(row) ?? `${sectionId.value}-${index}`) }
 async function load(force = false) {
+  if (!active || navigation.busy) { pendingLoad = true; return }
+  pendingLoad = false
   const sequence = ++requestSequence, projectId = navigation.browse.id, section = sectionId.value
   if (!config.value || !navigation.projectChosen) { payload.value = null; busy.value = false; error.value = navigation.projectChosen ? '未知的项目栏目' : '请先选择 ParaTranz 项目'; return }
   if (section === 'overview') { payload.value = null; error.value = ''; busy.value = false; return }
@@ -405,7 +417,8 @@ async function load(force = false) {
       if (historyBegin.value) query.begin = dateBoundary(historyBegin.value)
       if (historyEnd.value) query.end = dateBoundary(historyEnd.value, true)
     }
-    payload.value = await props.editor.api<unknown>('projectSection', query)
+    const result = await props.editor.api<unknown>('projectSection', query)
+    if (sequence === requestSequence) payload.value = result
   } catch (reason) { if (sequence === requestSequence) error.value = (reason as Error).message || `${sectionTitle.value}加载失败` }
   finally { if (sequence === requestSequence) busy.value = false }
 }
@@ -546,12 +559,15 @@ function startHeaderAction() {
 function closeDialog() { if (formBusy.value || actionBusy.value || detailBusy.value) return; dialogMode.value = ''; detailError.value = ''; formError.value = '' }
 async function searchMembers() {
   clearTimeout(memberSearchTimer)
+  const sequence = ++memberSearchSequence
   const query = memberSearch.value.trim()
-  if (!query) { userMatches.value = []; return }
+  if (!query || !active) { userMatches.value = []; userSearchBusy.value = false; return }
   userSearchBusy.value = true
-  try { userMatches.value = rowsFrom(await props.editor.api<unknown>('userSearch', { projectId: navigation.browse.id, query })) }
-  catch (reason) { formError.value = (reason as Error).message || '用户搜索失败' }
-  finally { userSearchBusy.value = false }
+  try {
+    const result = await props.editor.api<unknown>('userSearch', { projectId: navigation.browse.id, query })
+    if (sequence === memberSearchSequence) userMatches.value = rowsFrom(result)
+  } catch (reason) { if (sequence === memberSearchSequence) formError.value = (reason as Error).message || '用户搜索失败' }
+  finally { if (sequence === memberSearchSequence) userSearchBusy.value = false }
 }
 function selectMemberUser(user: Row) { selectedMemberUser.value = user; memberSearch.value = fieldValue(user, ['nickname', 'username']) }
 async function deleteActive() {
@@ -606,28 +622,53 @@ async function saveProjectSettings() {
   if (!name || name.length > 500 || desc.length > 50_000) { error.value = '项目名称须为 1 到 500 个字符，项目介绍最多 50000 个字符'; return }
   projectSettingsBusy.value = true; error.value = ''; notice.value = ''
   try {
-    await props.editor.api('updateProject', { projectId: navigation.browse.id, expectedName: expected.name, expectedDesc: expected.desc, name, desc })
+    await navigation.updateProject(name, desc, expected)
     projectSettingsExpected.value = { name, desc }
     payload.value = { ...objectValue(payload.value), name, desc }
-    Object.assign(navigation.browse, { name, desc })
-    const summary = navigation.projects.find(item => item.id === navigation.browse.id)
-    if (summary) summary.name = name
     notice.value = '项目资料已保存'
   } catch (reason) { error.value = (reason as Error).message || '项目资料保存失败' }
   finally { projectSettingsBusy.value = false }
 }
-function changeFilter() { if (page.value !== 1) page.value = 1; else void load() }
+function changeFilter() {
+  if (sectionId.value === 'members') return
+  if (page.value !== 1) page.value = 1
+  else if (sectionId.value !== 'tasks') void load()
+}
 function closeOnEscape(event: KeyboardEvent) { if (event.key === 'Escape') closeDialog() }
-watch(sectionId, () => { page.value = 1; search.value = ''; statusFilter.value = 'all'; taskStatusFilter.value = 'all'; memberRoleFilter.value = 'all'; categoryFilter.value = ''; announcementPinnedOnly.value = false; historyType.value = ''; historyBegin.value = ''; historyEnd.value = ''; artifactAgreement.value = false; dialogMode.value = ''; fileEditTarget.value = null })
-watch(() => navigation.browse.id, () => { termCatalogProjectId = 0; payload.value = null; page.value = 1; fileEditTarget.value = null; expandedFileFolders.value = [''] })
-watch(() => [sectionId.value, navigation.browse.id, page.value] as const, () => { void load() }, { immediate: true })
-watch(memberSearch, value => {
-  clearTimeout(memberSearchTimer)
-  if (selectedMemberUser.value && value !== fieldValue(selectedMemberUser.value, ['nickname', 'username'])) selectedMemberUser.value = null
-  if (value.trim().length >= 1) memberSearchTimer = setTimeout(() => { void searchMembers() }, 250)
+// Nuxt keeps each visited section mounted. Invalidate hidden sections without
+// starting a request for every one of them on each project switch.
+watch([sectionId, () => navigation.browse.id, () => navigation.projectChosen], () => {
+  ++requestSequence; ++detailSequence; ++memberSearchSequence
+  termCatalogProjectId = 0; payload.value = null; page.value = 1; search.value = ''
+  statusFilter.value = 'all'; taskStatusFilter.value = 'all'; memberRoleFilter.value = 'all'
+  categoryFilter.value = ''; announcementPinnedOnly.value = false; historyType.value = ''; historyBegin.value = ''; historyEnd.value = ''
+  dialogMode.value = ''; activeRow.value = null; detail.value = null; detailBusy.value = false; selectedTaskFile.value = ''
+  fileEditTarget.value = null; expandedFileFolders.value = ['']; artifactAgreement.value = false
+  projectSettingsExpected.value = null; projectSettingsName.value = ''; projectSettingsDesc.value = ''
+  resetForm(); error.value = ''; notice.value = ''; busy.value = false
 })
-watch(dialogMode, mode => { if (mode) window.addEventListener('keydown', closeOnEscape); else window.removeEventListener('keydown', closeOnEscape) })
-onBeforeUnmount(() => { clearTimeout(memberSearchTimer); window.removeEventListener('keydown', closeOnEscape) })
+watch([sectionId, () => navigation.browse.id, () => navigation.projectChosen, () => localPaging.value ? 1 : page.value], () => { void load() })
+watch(() => navigation.busy, busy => { if (!busy && active && pendingLoad) void load() })
+function activate() {
+  active = true
+  if (dialogMode.value) window.addEventListener('keydown', closeOnEscape)
+  if (pendingLoad) void load()
+}
+onMounted(activate)
+onActivated(activate)
+onDeactivated(() => {
+  active = false
+  if (busy.value) { ++requestSequence; pendingLoad = true; busy.value = false }
+  clearTimeout(memberSearchTimer); ++memberSearchSequence; userSearchBusy.value = false
+  window.removeEventListener('keydown', closeOnEscape)
+})
+watch(memberSearch, value => {
+  clearTimeout(memberSearchTimer); ++memberSearchSequence; userSearchBusy.value = false; userMatches.value = []
+  if (selectedMemberUser.value && value !== fieldValue(selectedMemberUser.value, ['nickname', 'username'])) selectedMemberUser.value = null
+  if (active && !selectedMemberUser.value && value.trim()) memberSearchTimer = setTimeout(() => { void searchMembers() }, 250)
+})
+watch(dialogMode, mode => { if (active && mode) window.addEventListener('keydown', closeOnEscape); else window.removeEventListener('keydown', closeOnEscape) })
+onBeforeUnmount(() => { active = false; ++requestSequence; ++memberSearchSequence; ++detailSequence; clearTimeout(memberSearchTimer); window.removeEventListener('keydown', closeOnEscape) })
 </script>
 
 <template>

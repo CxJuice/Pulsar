@@ -14,6 +14,7 @@ const { withTranslationTimeoutRetries } = require('./translation-retry.cjs');
 const { TranslationResultCache, providerCachedInputTokens } = require('./translation-result-cache.cjs');
 const { MCP_READ_CONCURRENCY, validateBatchIds, mapLimit, batchSummary } = require('./mcp-batch.cjs');
 const { createSerialQueue } = require('./serial-queue.cjs');
+const { createAppLog } = require('./app-log.cjs');
 const { createMcpOperationContext, waitForMcpRead } = require('./mcp-operation-context.cjs');
 const { McpRecoveryJournal } = require('./mcp-recovery-journal.cjs');
 
@@ -33,26 +34,70 @@ if (smoke) {
   // Keep the existing profile path when the displayed product and package names change.
   app.setPath('userData', path.join(app.getPath('appData'), 'sc-translate-kit'));
 }
+const appLog = createAppLog(path.join(app.getPath('userData'), 'app.log'));
+const log = appLog.write;
 const serviceKey = randomBytes(32).toString('hex');
 let mainWindow, loginWindow, dictionaryView, translatorView, auxCustomizationWindow, sidecar, serviceUrl, closing = false;
-let closeApproved = smoke, closeCheckPending = false, closeCheckTimer;
+let closeApproved = smoke, pendingClose, closeSequence = 0;
 let autoUpdatesEnabled = false;
 let autoUpdateState = { status: 'disabled', version: '', percent: 0, downloadUrl: '' };
-async function resolveCloseCheck(ok, message = '') {
-  if (!closeCheckPending || !mainWindow || mainWindow.isDestroyed()) return;
-  closeCheckPending = false;
-  clearTimeout(closeCheckTimer);
-  if (!ok) {
-    const result = await dialog.showMessageBox(mainWindow, {
-      type: 'warning', title: '关闭前仍有未保存工作',
-      message: message || '草稿或后台提交尚未完成。',
-      detail: '继续编辑可重试保存；强制退出可能丢失尚未落盘的修改。',
-      buttons: ['继续编辑', '强制退出'], defaultId: 0, cancelId: 0,
-    });
-    if (result.response !== 1 || mainWindow.isDestroyed()) return;
+function requestCloseCheck(install = false) {
+  if (pendingClose || closing || closeApproved || !mainWindow || mainWindow.isDestroyed()) {
+    return Promise.resolve({ ok: false, message: '应用正在关闭，请勿重复操作。' });
   }
-  closeApproved = true;
-  mainWindow.close();
+  const id = ++closeSequence;
+  return new Promise(resolve => {
+    const timer = setTimeout(() => { void resolveCloseCheck(id, false, '关闭前的保存检查没有响应。'); }, 60000);
+    pendingClose = { id, timer, install, resolve, responding: false };
+    try {
+      if (mainWindow.webContents.isCrashed?.()) {
+        void resolveCloseCheck(id, false, '工作台进程已退出，无法确认未保存的编辑。');
+      } else mainWindow.webContents.send('sc:prepare-close', id);
+    }
+    catch { void resolveCloseCheck(id, false, '无法检查未保存的编辑。'); }
+  });
+}
+async function resolveCloseCheck(id, ok, message = '') {
+  const check = pendingClose;
+  if (!check || id !== check.id || check.responding) return;
+  check.responding = true;
+  clearTimeout(check.timer);
+  let result = { ok: false, message: message || '草稿或后台提交尚未完成。' };
+  try {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (!ok) {
+      // Never launch an installer when the editor cannot confirm persistence.
+      if (check.install) return;
+      const answer = await dialog.showMessageBox(mainWindow, {
+        type: 'warning', title: '关闭前仍有未保存工作', message: result.message,
+        detail: '继续编辑可重试保存。强制退出可能丢失尚未保存到本机的修改。',
+        buttons: ['继续编辑', '强制退出'], defaultId: 0, cancelId: 0,
+      });
+      if (answer.response !== 1 || mainWindow.isDestroyed()) return;
+      // electron-updater also listens for normal app quits once a download
+      // completes. A forced exit must not count as an approved installation.
+      if (autoUpdatesEnabled) autoUpdater.autoInstallOnAppQuit = false;
+    }
+    closeApproved = true;
+    if (check.install) {
+      if (!autoUpdatesEnabled || autoUpdateState.status !== 'downloaded') throw new Error('更新尚未下载完成');
+      // electron-updater starts the installer synchronously, before before-quit.
+      autoUpdater.quitAndInstall(false, true);
+      if (autoUpdateState.status === 'error') throw new Error('无法启动更新安装程序。');
+    } else {
+      mainWindow.close();
+    }
+    result = { ok: true };
+  } catch (error) {
+    result = { ok: false, message: error.message || '关闭应用失败。' };
+  } finally {
+    pendingClose = undefined;
+    if (!result.ok) {
+      closeApproved = false;
+      try { mainWindow?.webContents.send('sc:close-cancelled', id); } catch { /* The window is gone. */ }
+    }
+    check.resolve(result);
+  }
 }
 let restartingService = false, activeServiceCredentials = null;
 let tokenLoginInFlight = false;
@@ -252,7 +297,7 @@ function readMcpSettings() {
     const stored = JSON.parse(safeStorage.decryptString(fs.readFileSync(mcpSettingsFile())));
     const port = Number(stored.port);
     const token = typeof stored.token === 'string' && /^[A-Za-z0-9_-]{40,100}$/.test(stored.token) ? stored.token : '';
-    const usesLegacyDefaultTextCount = stored.textCountMode === 'automatic' && stored.textCount === 25;
+    const usesLegacyDefaultTextCount = stored.settingsVersion == null && stored.textCountMode === 'automatic' && stored.textCount === 25;
     setMcpSettingsLoadError(fileExists && !token ? 'MCP 设置文件缺少有效令牌；已保存设置未被覆盖' : '');
     return {
       enabled: stored.enabled === true,
@@ -283,7 +328,7 @@ function persistMcpSettings(settings) {
   if (!safeStorage.isEncryptionAvailable()) throw new Error('当前系统没有可用的安全存储，无法保存 MCP 访问令牌');
   const target = mcpSettingsFile();
   fs.mkdirSync(path.dirname(target), { recursive: true });
-  fs.writeFileSync(`${target}.tmp`, safeStorage.encryptString(JSON.stringify(settings)));
+  fs.writeFileSync(`${target}.tmp`, safeStorage.encryptString(JSON.stringify({ ...settings, settingsVersion: 1 })));
   fs.renameSync(`${target}.tmp`, target);
 }
 function publicMcpSettings(settings = readMcpSettings()) {
@@ -450,10 +495,20 @@ function migrateLegacyLlmRequestUrl(value) {
   try { return validateLlmRequestUrl(target.href, true); }
   catch { return ''; }
 }
-function readTranslationSettings() {
-  if (!safeStorage.isEncryptionAvailable()) return defaultTranslationSettings();
+function readTranslationSettings(strict = false) {
   try {
-    const stored = JSON.parse(safeStorage.decryptString(fs.readFileSync(translationSettingsFile())));
+    if (!safeStorage.isEncryptionAvailable()) {
+      if (strict && fs.existsSync(translationSettingsFile())) throw new Error('Secure storage unavailable');
+      return defaultTranslationSettings();
+    }
+    let encrypted;
+    try { encrypted = fs.readFileSync(translationSettingsFile()); }
+    catch (error) {
+      if (error.code === 'ENOENT') return defaultTranslationSettings();
+      throw error;
+    }
+    const stored = JSON.parse(safeStorage.decryptString(encrypted));
+    if (!stored || typeof stored !== 'object' || Array.isArray(stored)) throw new Error('Invalid settings');
     const defaults = defaultTranslationSettings();
     const storedProxy = stored.proxy && typeof stored.proxy === 'object' && !Array.isArray(stored.proxy) ? stored.proxy : {};
     const proxyMode = ['system', 'direct', 'http', 'socks5'].includes(storedProxy.mode) ? storedProxy.mode : defaults.proxy.mode;
@@ -486,7 +541,12 @@ function readTranslationSettings() {
       clearAfterSaveNext: stored.clearAfterSaveNext !== false,
       useTermTranslations: stored.useTermTranslations !== false,
     };
-  } catch { return defaultTranslationSettings(); }
+  } catch {
+    if (strict) {
+      throw new Error('无法读取现有翻译设置，原文件已保留。请检查系统安全存储，或先备份应用数据目录中的 translation-settings.bin 再恢复。');
+    }
+    return defaultTranslationSettings();
+  }
 }
 function publicTranslationSettings(settings = readTranslationSettings()) {
   return {
@@ -512,10 +572,9 @@ function persistTranslationSettings(settings) {
   fs.renameSync(`${target}.tmp`, target);
   translationResultCache.clear();
 }
-function saveTranslationSettings(input) {
+function saveTranslationSettings(input, previous = readTranslationSettings(true)) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('翻译设置无效');
   if (!safeStorage.isEncryptionAvailable()) throw new Error('当前系统没有可用的安全存储，无法保存翻译 API 密钥');
-  const previous = readTranslationSettings();
   const provider = input.provider;
   const mode = input.mode === undefined ? previous.mode : input.mode;
   const deeplPlan = input.deeplPlan;
@@ -575,7 +634,7 @@ function saveTranslationSelection(input) {
   if (input.provider !== undefined && !['google', 'deepl', 'llm'].includes(input.provider)) throw new Error('翻译网站无效');
   if (input.mode === undefined && input.provider === undefined) throw new Error('没有可保存的翻译选择');
   if (!safeStorage.isEncryptionAvailable()) throw new Error('当前系统没有可用的安全存储，无法保存翻译设置');
-  const settings = readTranslationSettings();
+  const settings = readTranslationSettings(true);
   if (input.mode !== undefined) settings.mode = input.mode;
   if (input.provider !== undefined) settings.provider = input.provider;
   if (settings.provider === 'llm') settings.mode = 'api';
@@ -802,7 +861,7 @@ async function translateToChinese(text, suppliedContext = {}, signal) {
   const source = text;
   if (!source.trim()) throw new Error('没有可翻译的文本');
   if ([...source].length > 30000 || Buffer.byteLength(source, 'utf8') > 120000) throw new Error('单次翻译最多支持 30,000 个字符');
-  const settings = readTranslationSettings();
+  const settings = readTranslationSettings(true);
   const key = settings.provider === 'google' ? settings.googleApiKey : settings.provider === 'deepl' ? settings.deeplApiKey : settings.llmApiKey;
   if (settings.provider !== 'llm' && !key) throw new Error(`请先在「设置 → 翻译服务」配置${settings.provider === 'google' ? 'Google Cloud Translation' : 'DeepL API'} 密钥`);
   let target, headers, payload, responsesApi = false;
@@ -882,9 +941,37 @@ function scheduleWindowState() {
   clearTimeout(windowStateTimer);
   windowStateTimer = setTimeout(rememberWindowState, 300);
 }
-function rememberConnectionMethod(mode) {
-  try { fs.writeFileSync(connectionPreferenceFile(), JSON.stringify({ mode })); }
-  catch { log('Connection method preference could not be saved'); }
+function rememberConnectionMethod(mode, restoreToken = false) {
+  try {
+    const target = connectionPreferenceFile();
+    fs.writeFileSync(`${target}.tmp`, JSON.stringify({ mode, restoreToken }));
+    fs.renameSync(`${target}.tmp`, target);
+    return true;
+  } catch { log('Connection method preference could not be saved'); return false; }
+}
+function removeLoginFile(filename) {
+  try { fs.unlinkSync(filename); return true; }
+  catch (error) { return error.code === 'ENOENT'; }
+}
+function updateRememberedToken(token, projectId, remember) {
+  const target = credentialFile();
+  let saved = false, warning = '';
+  if (remember) {
+    try {
+      if (!safeStorage.isEncryptionAvailable()) throw new Error('Secure storage unavailable');
+      fs.writeFileSync(`${target}.tmp`, safeStorage.encryptString(JSON.stringify({ token: token.trim(), projectId })));
+      fs.renameSync(`${target}.tmp`, target);
+      saved = true;
+    } catch { warning = '已登录，但无法记住 Token。请检查系统安全存储和磁盘空间。'; }
+  }
+  // A verified login already changed the active account. Failure to update
+  // preferences must not leave the renderer connected as the previous user.
+  if (!saved) {
+    const cleared = removeLoginFile(target);
+    if (!removeLoginFile(`${target}.tmp`) || !cleared) warning = '已登录，但未能清除旧 Token 文件。请检查应用数据目录的写入权限。';
+  }
+  if (!rememberConnectionMethod('token', saved) && !warning) warning = '已登录，但无法保存本次登录偏好。';
+  return warning;
 }
 const presence = require('./presence.cjs')({
   credentials: presenceCredentials,
@@ -899,10 +986,6 @@ const presence = require('./presence.cjs')({
   log,
 });
 
-function log(message) {
-  fs.mkdirSync(app.getPath('userData'), { recursive: true });
-  fs.appendFileSync(path.join(app.getPath('userData'), 'app.log'), `${new Date().toISOString()} ${message}\n`);
-}
 function validateSender(event) {
   const url = event.senderFrame?.url || '';
   if (event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame || !(url.startsWith('sckit://app/') || (devUrl && new URL(url).origin === new URL(devUrl).origin))) {
@@ -924,7 +1007,7 @@ function macDmgDownloadUrl(info) {
   if (!zip) return '';
   try {
     const url = new URL(zip.url, 'https://pulsar.42kit.com/mac/universal/');
-    if (url.protocol !== 'https:' || url.hostname !== 'pulsar.42kit.com' || url.username || url.password || url.search || url.hash) return '';
+    if (url.origin !== 'https://pulsar.42kit.com' || url.username || url.password || url.search || url.hash) return '';
     const prefix = '/mac/universal/';
     const name = url.pathname.startsWith(prefix) ? url.pathname.slice(prefix.length) : '';
     if (!name || name.includes('/') || !/^Pulsar-[A-Za-z0-9.+-]+\.zip$/i.test(name)) return '';
@@ -1702,14 +1785,13 @@ async function mcpLoadString(projectId, stringId) {
   const result = await serviceRequest('/rpc/string', 'POST', { projectId, stringId });
   if (!result.ok || !result.data || typeof result.data !== 'object') throw new Error(result.message || '无法读取 ParaTranz 词条');
   if (Number(result.data.id) !== stringId) throw new Error('ParaTranz 返回了不匹配的词条');
-  const remoteProject = result.data.project;
-  if (remoteProject !== undefined) {
-    const remoteProjectId = remoteProject && typeof remoteProject === 'object'
-      ? Number(remoteProject.id)
-      : Number(remoteProject);
-    if (Number.isSafeInteger(remoteProjectId) && remoteProjectId !== projectId) throw new Error('ParaTranz 返回的词条不属于指定项目');
+  const item = result.data;
+  if (Number(item.project?.id ?? item.project) !== projectId) throw new Error('ParaTranz 返回的词条不属于指定项目');
+  if (typeof item.original !== 'string' || typeof item.translation !== 'string' ||
+      (!MCP_SUBMISSION_STAGES.includes(item.stage) && item.stage !== 9 && item.stage !== -1)) {
+    throw new Error('ParaTranz 返回的词条不完整，请重新读取');
   }
-  return result.data;
+  return { ...item, id: stringId, project: projectId };
 }
 function mcpRememberVersionSnapshot(projectId, stringId, accountId, item, draft) {
   const now = Date.now();
@@ -1932,9 +2014,8 @@ function mcpCheckWritePermission(session, projectId, permission, { overwrite = f
   if (stage !== undefined && !settings.permissions.saveStages.includes(stage)) throw new Error('Pulsar 设置不允许 MCP 将词条提交为此状态');
 }
 function mcpTranslation(value) {
-  const translation = typeof value === 'string' ? value.trim() : '';
-  if (!translation || translation.length > 16000 || translation.includes('\0')) throw new Error('译文无效或超过 16,000 个字符');
-  return translation;
+  if (typeof value !== 'string' || value.length > 16000 || !value.trim() || value.includes('\0')) throw new Error('译文无效或超过 16,000 个字符');
+  return value;
 }
 async function mcpPrepareDraft(args, session, drafts) {
   const translation = mcpTranslation(args.translation);
@@ -2036,9 +2117,13 @@ async function mcpPrepareRemoteSave(args, session, drafts, requireExistingTransl
     expectedUpdatedAt: latest.updatedAt, expectedTranslation: latest.translation, expectedStage: latest.stage,
     expectedOriginal: latest.original, rejectConflict: true, ...mcpExpectedDraft(snapshot) } };
 }
+function mcpSavedItemMatches({ args, payload }, item) {
+  return item?.id === args.stringId && item.project === args.projectId && item.original === payload.expectedOriginal &&
+    item.translation === payload.translation && item.stage === payload.stage;
+}
 async function mcpRemoteSaveResult(prepared, session, item, { skipDraftCleanup = false, cleared = false } = {}) {
   const { args, existing, snapshot, payload } = prepared;
-  const canonicalMatches = item?.id === args.stringId && item.translation === payload.translation && item.stage === payload.stage;
+  const canonicalMatches = mcpSavedItemMatches(prepared, item);
   const verificationWarning = item && !canonicalMatches ? 'ParaTranz 返回的当前内容与提交译文或状态不一致，请重新读取并检查历史；本机草稿已保留' : undefined;
   let draftCleared = cleared;
   if (!skipDraftCleanup && canonicalMatches && existing?.translation === payload.translation && session._mcpGeneration === mcpConnectionGeneration) {
@@ -2048,7 +2133,8 @@ async function mcpRemoteSaveResult(prepared, session, item, { skipDraftCleanup =
   }
   const frontendNotified = Boolean(item) && session._mcpGeneration === mcpConnectionGeneration &&
     mcpNotifyFrontend('sc:mcp-remote-saved', { accountId: session.user.id, connectionEpoch: session.connectionEpoch, projectId: args.projectId,
-      stringId: args.stringId, item, draftPresent: Boolean(existing), draftCleared });
+      stringId: args.stringId, item, draftPresent: Boolean(existing), draftCleared,
+      clearedDraft: draftCleared ? snapshot.draft : undefined });
   return { saved: true, destination: 'paratranz', projectId: args.projectId, stringId: args.stringId,
     stage: item?.stage ?? payload.stage, updatedAt: item?.updatedAt ?? null,
     localDraftCleared: draftCleared, localDraftPreserved: Boolean(existing && !draftCleared), frontendNotified,
@@ -2122,7 +2208,7 @@ async function mcpSaveTranslationsToParaTranz(args) {
       });
       const cleanup = accepted.filter(result => outcomes.get(result.stringId)?.saved &&
         result.prepared.existing?.translation === result.prepared.payload.translation &&
-        result.canonicalItem?.translation === result.prepared.payload.translation && result.canonicalItem?.stage === result.prepared.payload.stage);
+        mcpSavedItemMatches(result.prepared, result.canonicalItem));
       const clearedIds = new Set();
       if (cleanup.length && session._mcpGeneration === mcpConnectionGeneration) {
         const removed = await serviceRequest('/rpc/draftBatch', 'POST', { projectId: args.projectId, accountId: session.user.id,
@@ -2231,7 +2317,7 @@ async function restartServiceInternal(previousCredentials, intent) {
         log(`Credentials could not be restored after service restart: ${restored.message}`);
         throw new Error(`代理已切换，但 ParaTranz 登录恢复失败：${restored.message}`);
       }
-      if (intent === connectionIntent && mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('sc:session-restored', { ok: true, message: '' });
+      if (intent === connectionIntent && mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('sc:session-restored', { ok: true, message: '', session: restored.data });
     }
   } finally { restartingService = false; }
 }
@@ -2386,7 +2472,7 @@ async function restoreLoginSessionInternal(intent) {
     }
   } catch { log('Saved ParaTranz session cookies could not be restored'); }
 }
-async function cookieConnection(project = 0, attempts = 4, intent = connectionIntent) {
+async function cookieConnection(project = 0, attempts = 4, intent = connectionIntent, { freshProfile = false } = {}) {
   await connectionCleanup;
   let result = { ok: false, message: '尚未完成 ParaTranz 登录' };
   for (let attempt = 0; attempt < attempts; attempt++) {
@@ -2395,6 +2481,10 @@ async function cookieConnection(project = 0, attempts = 4, intent = connectionIn
     if (allowed.some(cookie => cookie.name === 'sid')) {
       result = await serviceRequest('/credentials', 'POST', { cookie: cookieHeader(allowed), projectId: project });
       if (result.ok || result.status === 401 || result.status === 403) return result;
+    } else if (freshProfile && attempt === 0) {
+      // No login is in progress on first launch. Retrying here delayed the
+      // user's first manual login and reported a failure on a clean profile.
+      return { ok: true, data: { authenticated: false, mode: 'none' } };
     }
     if (attempt < attempts - 1) await new Promise(resolve => setTimeout(resolve, 180 * (attempt + 1)));
   }
@@ -2411,10 +2501,12 @@ async function presenceLoginConnection() {
 }
 async function restoreConnection() {
   const intent = connectionIntent;
-  let preferred;
-  try { preferred = JSON.parse(fs.readFileSync(connectionPreferenceFile(), 'utf8')).mode; } catch { /* Keep legacy saved connections. */ }
+  let preference;
+  try { preference = JSON.parse(fs.readFileSync(connectionPreferenceFile(), 'utf8')); } catch { /* Keep legacy saved connections. */ }
+  const preferred = preference?.mode;
+  if (preferred === 'disconnected') return { ok: true, data: { authenticated: false, mode: 'none' } };
   const restoreSavedToken = async () => {
-    if (!safeStorage.isEncryptionAvailable() || !fs.existsSync(credentialFile())) return null;
+    if (preference?.restoreToken === false || !safeStorage.isEncryptionAvailable() || !fs.existsSync(credentialFile())) return null;
     try {
       const saved = JSON.parse(safeStorage.decryptString(fs.readFileSync(credentialFile())));
       return await tokenConnection(saved.token, 0, intent);
@@ -2430,7 +2522,8 @@ async function restoreConnection() {
   const tokenResult = await restoreSavedToken();
   if (tokenResult?.ok || tokenResult?.status === 499) return tokenResult;
   await restoreLoginSession(intent);
-  const webResult = await cookieConnection(0, 4, intent);
+  const freshProfile = !preferred && !tokenResult && !fs.existsSync(credentialFile()) && !fs.existsSync(sessionCookieFile());
+  const webResult = await cookieConnection(0, 4, intent, { freshProfile });
   if (webResult.ok || intent !== connectionIntent) return webResult;
   if (tokenResult) return tokenResult;
   if (preferred === 'token') return { ok: false, message: '请重新输入未记住的 API Token' };
@@ -2509,8 +2602,7 @@ function registerIpc() {
   ipcMain.handle('sc:update-install', event => {
     validateSender(event);
     if (!autoUpdatesEnabled || autoUpdateState.status !== 'downloaded') return { ok: false, message: '更新尚未下载完成' };
-    autoUpdater.quitAndInstall(false, true);
-    return { ok: true };
+    return requestCloseCheck(true);
   });
   ipcMain.handle('sc:build-info', event => {
     validateSender(event);
@@ -2519,7 +2611,7 @@ function registerIpc() {
   });
   ipcMain.on('sc:close-response', (event, result) => {
     validateSender(event);
-    void resolveCloseCheck(result?.ok === true, typeof result?.message === 'string' ? result.message.slice(0, 500) : '');
+    void resolveCloseCheck(result?.id, result?.ok === true, typeof result?.message === 'string' ? result.message.slice(0, 500) : '');
   });
   ipcMain.handle('sc:presence-login', async (event, project) => {
     validateSender(event);
@@ -2577,10 +2669,8 @@ function registerIpc() {
     await connectionRestoration;
     const result = await tokenConnection(token, project, intent);
     if (result.ok && intent === connectionIntent) {
-      if (remember && safeStorage.isEncryptionAvailable()) {
-        fs.writeFileSync(credentialFile(), safeStorage.encryptString(JSON.stringify({ token: token.trim(), projectId: project })));
-      } else if (fs.existsSync(credentialFile())) fs.unlinkSync(credentialFile());
-      rememberConnectionMethod('token');
+      const warning = updateRememberedToken(token, project, remember);
+      if (warning) return { ...result, message: warning };
     }
     return result;
   });
@@ -2591,7 +2681,9 @@ function registerIpc() {
     if (intent !== connectionIntent) return { ok: false, status: 499, message: '登录操作已取消' };
     if (!Number.isSafeInteger(project) || project < 0 || project > 2147483647) return { ok: false, message: '项目 ID 无效' };
     const result = await login(project);
-    if (result.ok && intent === connectionIntent) rememberConnectionMethod('session');
+    if (result.ok && intent === connectionIntent && !rememberConnectionMethod('session')) {
+      return { ...result, message: '已登录，但无法保存本次登录偏好。' };
+    }
     return result;
   });
   ipcMain.handle('sc:disconnect', async event => {
@@ -2599,16 +2691,25 @@ function registerIpc() {
     cancelConnectionIntent();
     presence.stop();
     activeServiceCredentials = null;
-    if (fs.existsSync(credentialFile())) fs.unlinkSync(credentialFile());
-    if (fs.existsSync(connectionPreferenceFile())) fs.unlinkSync(connectionPreferenceFile());
-    if (fs.existsSync(sessionCookieFile())) fs.unlinkSync(sessionCookieFile());
+    // Do not restore a partially cleared profile if cleanup is interrupted.
+    rememberConnectionMethod('disconnected');
     const disconnected = serviceRequest('/credentials', 'DELETE');
+    let cleared = true;
     connectionCleanup = queueConnectionCookies(async () => {
-      await session.fromPartition('persist:paratranz').clearStorageData({ storages: ['cookies', 'localstorage'] });
+      for (const file of [credentialFile(), sessionCookieFile()]) {
+        if (!removeLoginFile(file)) cleared = false;
+        if (!removeLoginFile(`${file}.tmp`)) cleared = false;
+      }
+      try { await session.fromPartition('persist:paratranz').clearStorageData({ storages: ['cookies', 'localstorage'] }); }
+      catch { cleared = false; }
       await disconnected;
+      if (cleared) removeLoginFile(connectionPreferenceFile());
     });
     await connectionCleanup;
-    return disconnected;
+    const result = await disconnected;
+    return result.ok && !cleared
+      ? { ...result, message: '已断开连接，但未能清除所有本地登录数据。请检查应用数据目录权限并在重新登录后再次断开。' }
+      : result;
   });
   ipcMain.handle('sc:cambridge-lookup', async (event, query) => {
     validateSender(event);
@@ -2699,7 +2800,8 @@ function registerIpc() {
   });
   ipcMain.handle('sc:translation-settings:get', event => {
     validateSender(event);
-    return { ok: true, data: publicTranslationSettings() };
+    try { return { ok: true, data: publicTranslationSettings(readTranslationSettings(true)) }; }
+    catch (error) { return { ok: false, message: error.message }; }
   });
   ipcMain.handle('sc:proxy-test', async (event, proxy) => {
     validateSender(event);
@@ -2710,16 +2812,15 @@ function registerIpc() {
     validateSender(event);
     return queueProxySettings(async () => { try {
       await connectionRestoration;
-      const previousSettings = readTranslationSettings();
+      const previousSettings = readTranslationSettings(true);
       const previousProxy = JSON.stringify(previousSettings.proxy);
       if (activeTranslationRequests.size && JSON.stringify(settings?.proxy) !== previousProxy) throw new Error('翻译请求正在进行，请先等待完成或停止后再切换代理');
       const previousCredentials = activeServiceCredentials ? { ...activeServiceCredentials } : null;
       const intent = connectionIntent;
-      const data = saveTranslationSettings(settings);
-      const savedSettings = readTranslationSettings();
-      if (previousProxy !== JSON.stringify(savedSettings.proxy)) {
+      const data = saveTranslationSettings(settings, previousSettings);
+      if (previousProxy !== JSON.stringify(data.proxy)) {
         try {
-          await configureGlobalProxy(savedSettings);
+          await configureGlobalProxy(data);
           translatorProxySignature = '';
           await restartService(previousCredentials, intent);
         } catch (reason) {
@@ -2741,8 +2842,10 @@ function registerIpc() {
   });
   ipcMain.handle('sc:translation-selection:save', (event, selection) => {
     validateSender(event);
-    try { return { ok: true, data: saveTranslationSelection(selection) }; }
-    catch (error) { return { ok: false, message: error.message }; }
+    return queueProxySettings(() => {
+      try { return { ok: true, data: saveTranslationSelection(selection) }; }
+      catch (error) { return { ok: false, message: error.message }; }
+    });
   });
   ipcMain.handle('sc:translate-to-chinese', async (event, text, context, requestId) => {
     validateSender(event);
@@ -2879,6 +2982,7 @@ async function smokeCapture() {
   fs.writeFileSync(path.join(folder, 'electron-preview.png'), image.toPNG());
   log(`Smoke capture: ${ui.rows} rows, bridge=${ui.bridge}`);
   closing = true; sidecar?.kill();
+  await appLog.flush();
   app.exit(ui.welcome && ui.rows === 0 && ui.bridge && status.ok && ipc.session.ok && ipc.draftProtected && (!mcp || mcp.passed) && (!network || (!network.ok && network.status === 401)) ? 0 : 1);
 }
 
@@ -2899,6 +3003,7 @@ else {
     log('Second launch requested; revealing editor');
     revealEditor();
   });
+  let editorLoaded = false;
   app.whenReady().then(async () => {
     log(`Starting ${smoke ? 'diagnostic' : 'editor'}: pid=${process.pid} version=${app.getVersion()} packaged=${app.isPackaged}`);
     if (devUrl && new URL(devUrl).hostname !== '127.0.0.1') throw new Error('开发服务器必须位于 127.0.0.1');
@@ -2921,11 +3026,7 @@ else {
     mainWindow.on('close', event => {
       if (!closeApproved) {
         event.preventDefault();
-        if (!closeCheckPending) {
-          closeCheckPending = true;
-          mainWindow.webContents.send('sc:prepare-close');
-          closeCheckTimer = setTimeout(() => { void resolveCloseCheck(false, '关闭前的保存检查没有响应。'); }, 60000);
-        }
+        void requestCloseCheck();
         return;
       }
       rememberWindowState();
@@ -2945,6 +3046,7 @@ else {
     registerIpc();
     configureAutoUpdater();
     await mainWindow.loadURL(devUrl || 'sckit://app/');
+    editorLoaded = true;
     if (smoke) await smokeCapture();
     else {
       if (restored.maximized) mainWindow.maximize();
@@ -2952,7 +3054,7 @@ else {
       connectionRestoration = restoreConnection()
         .catch(error => ({ ok: false, message: error.message || '登录恢复失败' }))
         .then(result => {
-          if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('sc:session-restored', { ok: result.ok, message: result.message || '' });
+          if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('sc:session-restored', { ok: result.ok, message: result.message || '', session: result.data });
           return result;
         });
       const updateCheckTimer = setTimeout(() => { void checkForAutoUpdate(); }, 10000);
@@ -2962,7 +3064,12 @@ else {
   }).catch(error => {
     log(`${smoke ? 'Diagnostic' : 'Startup'} failed: ${error.message}`);
     if (smoke) { closing = true; sidecar?.kill(); process.stderr.write(`Diagnostic failed: ${error.message}\n`); app.exit(1); }
-    else { dialog.showErrorBox('Pulsar 启动失败', error.message); app.quit(); }
+    else {
+      // A window whose initial page failed to load has no close IPC listener.
+      if (!editorLoaded) closeApproved = true;
+      dialog.showErrorBox('Pulsar 启动失败', error.message);
+      app.quit();
+    }
   });
 }
 let quitCleanupComplete = false;
@@ -2977,6 +3084,7 @@ app.on('before-quit', event => {
     await mcpOperations.drain();
     await stopService();
     if (dictionaryView && !dictionaryView.webContents.isDestroyed()) dictionaryView.webContents.destroy();
+    await appLog.flush();
     quitCleanupComplete = true;
     app.quit();
   })().catch(error => { log(`Quit cleanup failed: ${error.message}`); quitCleanupComplete = true; app.quit(); });

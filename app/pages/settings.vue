@@ -5,13 +5,14 @@ import type { WorkspaceNavigation } from '~/composables/useWorkspaceNavigation'
 import type { AutoUpdateState, LocalFontData, McpSettings, ProxyTestResult, TranslationMode, TranslationProvider, TranslationProxyMode, TranslationSettings, TranslationSettingsUpdate } from '~/types/editor'
 import { appearanceStorageKey, cssFontFamily, defaultAccentColors, defaultAppearanceSettings, defaultBackgroundColors, defaultFontFamily, safeFontFamily, validListTextLimit } from '~/utils/appearance'
 import type { AppearanceSettings, AppearanceTextRegion, AppearanceTheme, ListTextRegion } from '~/utils/appearance'
+import { waitForIdle } from '~/utils/waitForIdle'
 import { compileTermExemptionRules, defaultTermExemptionRules } from '~/utils/termHighlights'
 import { stageLabels } from '~/utils/text'
 import packageInfo from '../../package.json'
 
 const props = defineProps<{ editor: UnwrapNestedRefs<ReturnType<typeof useEditor>> }>()
-const flushWorkspace = inject<() => Promise<void>>('workspace-flush-surfaces', () => props.editor.flushDraft(true))
 const navigation = inject<WorkspaceNavigation>('workspace-navigation')!
+onBeforeRouteLeave(() => !navigation.changingSettings)
 const theme = inject<Ref<string>>('workspace-theme')!
 const translationLayout = inject<Ref<'horizontal' | 'vertical'>>('workspace-translation-layout')!
 const appearance = inject<Ref<AppearanceSettings>>('workspace-appearance')!
@@ -393,6 +394,7 @@ async function loadTranslationSettings() {
   finally { translationBusy.value = false }
 }
 async function saveTranslationSettings() {
+  if (translationBusy.value || navigation.blocked) return
   if (!window.scKit) { translationError.value = '翻译服务设置仅在桌面应用中可用。'; return }
   translationBusy.value = true; translationError.value = ''; translationNotice.value = ''
   const update: TranslationSettingsUpdate = {
@@ -412,8 +414,8 @@ async function saveTranslationSettings() {
     ...(translationConfig.provider === 'llm' ? llmApiKey.value.trim() ? { llmApiKey: llmApiKey.value.trim() } : clearLlmApiKey.value ? { clearLlmApiKey: true } : {} : {}),
   }
   try {
-    await flushWorkspace()
-    await props.editor.waitForSubmissions()
+    navigation.changingSettings = true
+    await navigation.prepareSessionChange()
     const result = await window.scKit.saveTranslationSettings(update)
     if (!result.ok || !result.data) throw new Error(result.message || '保存翻译设置失败')
     applyTranslationSettings(result.data)
@@ -424,7 +426,7 @@ async function saveTranslationSettings() {
     window.dispatchEvent(new CustomEvent('sckit:translation-settings-updated', { detail: result.data }))
     translationNotice.value = '翻译服务设置已保存。'
   } catch (reason) { translationError.value = (reason as Error).message || '保存翻译设置失败' }
-  finally { translationBusy.value = false }
+  finally { navigation.changingSettings = false; translationBusy.value = false }
 }
 async function loadMcpSettings() {
   if (!window.scKit || mcpBusy.value) return
@@ -441,10 +443,10 @@ async function loadMcpSettings() {
   finally { mcpBusy.value = false }
 }
 async function refreshMcpRuntimeStatus() {
-  if (!window.scKit) return
+  if (!window.scKit || mcpBusy.value) return
   try {
     const result = await window.scKit.getMcpSettings()
-    if (!result.ok || !result.data) return
+    if (!result.ok || !result.data || mcpBusy.value) return
     mcpConfig.running = result.data.running
     mcpConfig.lifecycle = result.data.lifecycle
     mcpConfig.url = result.data.url
@@ -464,6 +466,7 @@ function stopMcpStatusRefresh() {
   mcpStatusTimer = undefined
 }
 async function saveMcpSettings(rotateToken = false) {
+  if (mcpBusy.value) return
   if (!window.scKit) { mcpError.value = 'MCP 服务设置仅在桌面应用中可用。'; return }
   const recoveringUnreadableSettings = !mcpConfig.token && mcpConfig.error.includes('MCP 设置文件')
   if (mcpPermissionRefreshTimer) clearTimeout(mcpPermissionRefreshTimer)
@@ -548,8 +551,25 @@ async function applyMcpPermissionsAutomatically() {
   }
 }
 watch(() => JSON.stringify(mcpConfig.permissions), () => {
-  scheduleMcpPermissionAutoApply(mcpPermissionAutoApplyDelay())
+  if (!mcpBusy.value) scheduleMcpPermissionAutoApply(mcpPermissionAutoApplyDelay())
 }, { flush: 'sync' })
+async function flushMcpPermissions() {
+  if (!mcpPermissionRefreshTimer) return
+  clearTimeout(mcpPermissionRefreshTimer)
+  mcpPermissionRefreshTimer = undefined
+  await applyMcpPermissionsAutomatically()
+}
+const registerCloseFlusher = inject<(flush: (closing: boolean) => Promise<void>) => () => void>('workspace-close-flusher')
+const unregisterSettingsFlusher = registerCloseFlusher?.(async closing => {
+  if (!closing) return
+  const savingTranslation = navigation.changingSettings
+  const savingMcp = !!mcpPermissionRefreshTimer || mcpBusy.value
+  if (!savingTranslation && !savingMcp) return
+  await waitForIdle(() => navigation.changingSettings || mcpBusy.value, '设置仍在保存，请稍后重试关闭')
+  if (savingMcp) await flushMcpPermissions()
+  if (savingTranslation && translationError.value) throw new Error(translationError.value)
+  if (savingMcp && mcpError.value) throw new Error(mcpError.value)
+})
 function resetMcpPrompt() {
   mcpConfig.defaultPrompt = DEFAULT_MCP_PROMPT
   mcpError.value = ''
@@ -581,8 +601,9 @@ onMounted(() => {
   void refreshAutoUpdateStatus()
   void loadMcpSettings()
   startMcpStatusRefresh()
-  theme.value = localStorage.getItem('sckit-theme') || 'light'
   try {
+    const savedTheme = localStorage.getItem('sckit-theme')
+    if (savedTheme === 'dark' || savedTheme === 'light') theme.value = savedTheme
     const savedLayout = localStorage.getItem('sckit-translation-layout')
     if (savedLayout === 'horizontal' || savedLayout === 'vertical') translationLayout.value = savedLayout
   } catch { /* Keep the default layout when storage is unavailable. */ }
@@ -591,20 +612,13 @@ onMounted(() => {
 onActivated(() => { if (loadedTranslationConfig.value) void loadTranslationSettings(); void loadMcpSettings(); void refreshAutoUpdateStatus(); startMcpStatusRefresh() })
 onDeactivated(() => {
   stopMcpStatusRefresh()
-  if (mcpPermissionRefreshTimer) {
-    clearTimeout(mcpPermissionRefreshTimer)
-    mcpPermissionRefreshTimer = undefined
-    void applyMcpPermissionsAutomatically()
-  }
+  void flushMcpPermissions()
 })
 onBeforeUnmount(() => {
   stopMcpStatusRefresh()
   removeAutoUpdateListener?.()
-  if (mcpPermissionRefreshTimer) {
-    clearTimeout(mcpPermissionRefreshTimer)
-    mcpPermissionRefreshTimer = undefined
-    void applyMcpPermissionsAutomatically()
-  }
+  unregisterSettingsFlusher?.()
+  void flushMcpPermissions()
 })
 </script>
 <template>
@@ -807,7 +821,7 @@ onBeforeUnmount(() => {
           <div class="translation-settings-footer settings-card--wide">
             <p v-if="translationError" class="sidebar-message error" role="alert">{{ translationError }}</p>
             <p v-else-if="translationNotice" class="sidebar-message" role="status">{{ translationNotice }}</p>
-            <button class="button primary" :disabled="translationBusy || !editor.desktop" type="submit"><LoadingIndicator v-if="translationBusy" :size="14" label="正在保存翻译设置" />{{ translationBusy ? '保存中…' : '保存设置' }}</button>
+            <button class="button primary" :disabled="translationBusy || navigation.blocked || !editor.desktop" type="submit"><LoadingIndicator v-if="translationBusy" :size="14" label="正在保存翻译设置" />{{ translationBusy ? '保存中…' : '保存设置' }}</button>
           </div>
         </form>
       </section>

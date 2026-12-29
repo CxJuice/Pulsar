@@ -4,7 +4,8 @@ import { matchSuggestions } from '~/utils/textWorker'
 import { toParaTranzText } from '~/utils/translationText'
 import { sortFilesByCompletion } from '~/utils/fileSort'
 import { EntryAuxCache } from '~/utils/entryAuxCache'
-import { ListRequestCoordinator } from '~/utils/listRequestCoordinator'
+import { collectStringPages, ListRequestCoordinator } from '~/utils/listRequestCoordinator'
+import { waitForIdle } from '~/utils/waitForIdle'
 
 const emptyProject = (): ProjectInfo => ({ id: 0, name: '', source: '', dest: '' })
 const emptyFile = (): FileInfo => ({ id: 0, name: '', project: 0, total: 0, translated: 0, disputed: 0, checked: 0, reviewed: 0, hidden: 0, locked: 0, words: 0 })
@@ -12,6 +13,14 @@ const emptyAdvancedFilters = (): AdvancedStringFilters => ({
   conditions: [], filename: '', fileLabels: [], stages: [], createdAtFrom: '', createdAtTo: '', updatedAtFrom: '', updatedAtTo: '',
   lastModifiedScope: '', lastModifiedBy: [], translateBy: [], reviewBy: [], searchInCurrentFile: true, ignoreCase: false, includeHidden: false,
 })
+function validCatalogEntry(entry: { id: number; name: string }) {
+  return !!entry && Number.isSafeInteger(entry.id) && entry.id > 0 && typeof entry.name === 'string'
+}
+function validStringItem(item: StringItem, project: unknown) {
+  return !!item && Number.isSafeInteger(item.id) && item.id > 0 && item.project === project &&
+    typeof item.key === 'string' && typeof item.original === 'string' && typeof item.translation === 'string' &&
+    [0, 1, 2, 3, 5, 9, -1].includes(item.stage)
+}
 function serviceErrorStatus(reason: unknown) {
   return reason && typeof reason === 'object' && 'status' in reason && typeof reason.status === 'number'
     ? reason.status
@@ -23,8 +32,9 @@ function cloneAdvancedFilters(filters: AdvancedStringFilters): AdvancedStringFil
 }
 interface Submission {
   id: number; item: StringItem; fileId: number; accountId: number; translation: string; stage: number
+  session: number; connectionEpoch?: number
 }
-interface SubmissionFailure extends Submission { message: string }
+interface SubmissionFailure extends Submission { message: string; persisted: boolean }
 interface WorkspaceLocation {
   projectId: number
   fileId: number
@@ -45,6 +55,7 @@ export function useEditor() {
   const project = ref<ProjectInfo>(emptyProject()), file = ref<FileInfo>(emptyFile())
   const files = ref<FileInfo[]>([]), items = ref<StringItem[]>([])
   const sortedFiles = computed(() => sortFilesByCompletion(files.value))
+  const fileNames = computed(() => new Map(files.value.map(entry => [entry.id, entry.name])))
   const selected = ref<StringItem | null>(items.value[0] || null)
   const navigationHistory = ref<WorkspaceLocation[]>([])
   const canGoBack = computed(() => navigationHistory.value.length > 0)
@@ -55,6 +66,8 @@ export function useEditor() {
     return `返回 ${locationName} · ${previous.key || '此前位置'}`
   })
   const text = ref(''), editStage = ref(0), translationDisplayCleared = ref(false), stageFilter = ref<number | null>(0), search = ref(''), searchMode = ref('text')
+  let blankVerification: 'pending' | 'failed' | null = null
+  let preferredStage: number | null = null
   const page = ref(1), pageSize = ref(50), pageCount = ref(1), rowCount = ref(0), fileId = ref(0), sort = ref('default')
   const advancedFilters = ref<AdvancedStringFilters>(emptyAdvancedFilters())
   const aggregateMode = computed(() => project.value.id > 0 && fileId.value === 0)
@@ -71,7 +84,7 @@ export function useEditor() {
   watch(aggregateFile, summary => { if (aggregateMode.value) file.value = summary }, { flush: 'sync' })
   function stringFileName(item: StringItem) {
     const sourceFileId = item.fileId || item.file?.id
-    return item.file?.name || files.value.find(entry => entry.id === sourceFileId)?.name
+    return (sourceFileId && fileNames.value.get(sourceFileId)) || item.file?.name
       || (sourceFileId ? `文件 ${sourceFileId}` : aggregateMode.value ? '未知文件' : file.value.name)
   }
   function inCurrentScope(item: StringItem, fallbackFileId = fileId.value) {
@@ -81,7 +94,7 @@ export function useEditor() {
     if (!workspaceReady.value || project.value.id <= 0) return null
     const item = selected.value
     const sourceFileId = item?.fileId || item?.file?.id || fileId.value
-    const sourceFile = item?.file?.name || files.value.find(entry => entry.id === sourceFileId)?.name || file.value.name
+    const sourceFile = fileNames.value.get(sourceFileId) || item?.file?.name || file.value.name
     return {
       projectId: project.value.id,
       // Keep the active scope (including the all-files aggregate) separate from
@@ -107,13 +120,14 @@ export function useEditor() {
   const listBusy = ref(false), listProgress = ref(''), error = ref(''), notice = ref(''), draftStatus = ref('')
   const pendingSubmissions = ref<Submission[]>([]), submissionFailures = ref<SubmissionFailure[]>([])
   const pendingCount = computed(() => pendingSubmissions.value.length)
-  const submissionQueue: Array<{ submission: Submission; persisted: Promise<boolean> }> = []
+  const submissionQueue: Array<{ submission: Submission; persisted: Promise<Draft | undefined>; advance?: { sequence: number; clear: boolean } }> = []
   const submittedVersions = new Map<string, StringItem>()
   let submissionId = 0, processingSubmissions = false
   const submissionProcessing = ref(false)
   const requestCount = ref(0), reloadBusy = ref(false), exportBusy = ref(false)
   const selectedIds = ref<number[]>([]), drafts = ref<Record<string, Draft>>({})
-  const legacyDraftCount = ref(0)
+  const legacyDraftCount = ref(0), draftRecovery = ref('')
+  let reportedRecovery = ''
   const panel = ref<'context' | 'suggestions' | 'history' | 'terms' | 'quality' | 'comments' | 'dictionary'>('suggestions')
   const suggestions = ref<Suggestion[]>([]), terms = ref<Term[]>([]), history = ref<HistoryEntry[]>([])
   const auxiliaryCacheVersion = ref(0)
@@ -126,7 +140,7 @@ export function useEditor() {
   const presenceLoginBusy = ref(false)
   const presence = reactive(usePresence(presenceProjectId, computed(() => selected.value?.id || null), computed(() => desktop.value && connected.value && sessionInfo.value.authenticated), computed(() => workspaceReady.value && ![9, -1].includes(selected.value?.stage ?? 0))))
   let draftTimer: ReturnType<typeof setTimeout>, searchTimer: ReturnType<typeof setTimeout>
-  let listSequence = 0, auxSequence = 0, historySequence = 0, termsSequence = 0, selectionSequence = 0, changing = false, draftGeneration = 0, termsLoaded = false
+  let listSequence = 0, auxSequence = 0, historySequence = 0, termsSequence = 0, selectionSequence = 0, changing = false, sessionGeneration = 0, termsLoaded = false
   let suggestionsLoaded = false, historyLoaded = false, openingString = false, suppressFilterWatch = false
   let suggestionsRequest: { sequence: number; promise: Promise<void> } | undefined
   let historyRequest: { sequence: number; promise: Promise<void> } | undefined
@@ -139,7 +153,8 @@ export function useEditor() {
   const globalSortLimit = 20_000
   let updatedSortNeedsRefresh = false
   let prefetchTimer: ReturnType<typeof setTimeout> | undefined, prefetchSequence = 0, disposed = false
-  const auxiliaryKey = (item: StringItem) => JSON.stringify([sessionInfo.value.user?.id, sessionInfo.value.mode, item.project, item.id, item.original])
+  const auxiliaryKey = (item: StringItem) => JSON.stringify([sessionInfo.value.user?.id, sessionInfo.value.connectionEpoch, sessionInfo.value.mode, item.project, item.id, item.original])
+  const workspaceTerms = computed(() => terms.value.map(term => ({ term: term.term, translation: term.translation, note: term.note || '' })))
   function reportMcpWorkspaceContext() {
     if (!import.meta.client || !window.scKit) return
     if (disposed || !connected.value || !workspaceReady.value || !sessionInfo.value.authenticated) { window.scKit.reportMcpWorkspaceContext(null); return }
@@ -156,13 +171,13 @@ export function useEditor() {
       editorText: text.value,
       editorStage: editStage.value,
       dirty: dirty.value,
-      terms: terms.value.map(term => ({ term: term.term, translation: term.translation, note: term.note || '' })),
+      terms: workspaceTerms.value,
     })
   }
   function hasAdvancedFilterCriteria() {
     const filters = advancedFilters.value
     return filters.conditions.some(condition => condition.value !== '' || ['@=', '!@='].includes(condition.operator)) ||
-      !!filters.filename.trim() || filters.stages.length > 0 || !!filters.createdAtFrom || !!filters.createdAtTo ||
+      !!filters.filename.trim() || filters.fileLabels.length > 0 || filters.stages.length > 0 || !!filters.createdAtFrom || !!filters.createdAtTo ||
       !!filters.updatedAtFrom || !!filters.updatedAtTo || !!filters.lastModifiedScope || filters.lastModifiedBy.length > 0 ||
       filters.translateBy.length > 0 || filters.reviewBy.length > 0 || filters.ignoreCase || filters.includeHidden ||
       (fileId.value > 0 && !filters.searchInCurrentFile)
@@ -198,30 +213,36 @@ export function useEditor() {
     else if (includeSort && sort.value === 'updated') params.push(['orderBy', '-updatedAt'])
     return params
   }
-  function lengthStringsQueryKey() {
+  function sortedStringsQueryKey() {
     return JSON.stringify([project.value.id, fileId.value, stageFilter.value, searchMode.value, search.value, sort.value, advancedFilters.value])
   }
-  function updateSortedViewAfterSave(preferSaved = false) {
-    if (sort.value === 'key') {
-      // A compatibility fallback caches remote pages; refresh their row data after edits.
-      clientSortedStringsCache.value = null
-    } else if (sort.value === 'updated') {
+  function updateSortedViewAfterSave(saved: StringItem, preferSaved = false) {
+    if (sort.value === 'updated') {
       // ParaTranz owns updatedAt and the order of ties. Refresh its page after a save.
       clientSortedStringsCache.value = null
       updatedSortNeedsRefresh = true
       if (preferSaved) page.value = 1
-    } else if (sort.value === 'length') {
-      // A stage change can alter the cached filtered set, so rebuild it on the next page load.
-      clientSortedStringsCache.value = null
+      return
     }
+    const cache = clientSortedStringsCache.value
+    if (!cache) return
+    // A translation-only edit cannot move a row sorted by key or original length.
+    // For text queries and advanced filters only the server can decide membership.
+    if (cache.key === sortedStringsQueryKey() && !search.value.trim() && !hasAdvancedFilterCriteria()) {
+      const index = cache.items.findIndex(row => row.id === saved.id && row.project === saved.project)
+      const previous = cache.items[index]
+      if (previous && previous.original === saved.original && previous.key === saved.key &&
+        previous.fileId === saved.fileId && ![9, -1].includes(saved.stage)) {
+        if (stageFilter.value !== null && saved.stage !== stageFilter.value) cache.items.splice(index, 1)
+        else cache.items[index] = saved
+        return
+      }
+    }
+    clientSortedStringsCache.value = null
   }
-
-  function orderedItems(rows: StringItem[]) {
-    const result = [...rows]
-    if (sort.value === 'length') result.sort((a, b) => b.original.length - a.original.length)
-    return result
-  }
-  const visibleItems = computed(() => orderedItems(items.value))
+  const visibleItems = computed(() => sort.value === 'length'
+    ? [...items.value].sort((a, b) => b.original.length - a.original.length)
+    : items.value)
   function adjacentItem(direction: number) {
     if (!selected.value) return undefined
     const rows = visibleItems.value, at = rows.findIndex(item => item.id === selected.value!.id)
@@ -243,8 +264,10 @@ export function useEditor() {
     const queued = pendingSubmissions.value.findLast(job => job.item.project === item.project && job.item.id === item.id)
     return toParaTranzText(text.value) !== toParaTranzText(queued?.translation ?? item.translation) || editStage.value !== (queued?.stage ?? item.stage)
   })
-  watch(() => [connected.value, workspaceReady.value, sessionInfo.value, project.value.id, project.value.name, file.value.id, file.value.name, selected.value, text.value, editStage.value, dirty.value, terms.value],
-    reportMcpWorkspaceContext, { deep: true, flush: 'sync' })
+  // Report one consistent snapshot per Vue update, including edits before the next IPC event.
+  watch([connected, workspaceReady, () => sessionInfo.value.authenticated, () => sessionInfo.value.user?.id,
+    () => sessionInfo.value.connectionEpoch, () => project.value.id, () => project.value.name,
+    () => file.value.id, () => file.value.name, selected, text, editStage, dirty, workspaceTerms], reportMcpWorkspaceContext)
   const locked = computed(() => [9, -1].includes(selected.value?.stage ?? 0))
   const qualityTermExemptionPatterns = shallowRef<readonly RegExp[]>()
   const issues = computed(() => selected.value ? qualityIssues(selected.value.original, text.value, selected.value.key, terms.value, qualityTermExemptionPatterns.value) : [])
@@ -260,9 +283,12 @@ export function useEditor() {
   async function api<T>(action: RequestAction, payload: Record<string, unknown> = {}, requestId?: string): Promise<T> {
     const bridge = window.scKit
     if (!bridge) throw new Error('请在 Electron 应用中连接 ParaTranz')
+    const generation = sessionGeneration
+    const epoch = sessionInfo.value.connectionEpoch
     requestCount.value++
     try {
       const result = await bridge.request<T>(action, payload, requestId)
+      if (generation !== sessionGeneration || epoch !== sessionInfo.value.connectionEpoch) throw new Error('登录已变更，此次请求结果已失效')
       if (!result.ok) {
         if (result.status === 401) sessionInfo.value.authenticated = false
         const error = new Error(result.message || '请求失败')
@@ -270,10 +296,41 @@ export function useEditor() {
         throw error
       }
       const data = result.data
-      if (action === 'string' || action === 'save') return normalizeStringItem(data) as T
-      const stringPage = data as unknown as StringPage
-      if (action === 'strings' && data && typeof data === 'object' && Array.isArray(stringPage.results)) {
-        return { ...stringPage, results: stringPage.results.map(normalizeStringItem) } as T
+      if (action === 'projects' && (!Array.isArray(data) || !data.every(validCatalogEntry))) {
+        throw new Error('项目列表数据无效，请重新载入')
+      }
+      if (action === 'project') {
+        const info = data as unknown as ProjectInfo
+        if (!validCatalogEntry(info) || info.id !== payload.projectId) throw new Error('返回的项目与请求不一致，请重新载入')
+      }
+      if (action === 'files' && (!Array.isArray(data) || data.some(file => !validCatalogEntry(file) || file.project !== payload.projectId))) {
+        throw new Error('文件列表包含无效或不属于当前项目的记录，请重新载入')
+      }
+      if (action === 'string' || action === 'save') {
+        const item = normalizeStringItem(data)
+        if (action === 'string' && (!validStringItem(item, payload.projectId) || item.id !== payload.stringId)) {
+          throw new Error('ParaTranz 返回的词条与请求不一致，请重新载入')
+        }
+        return item as T
+      }
+      if (action === 'strings') {
+        const response = data as unknown as StringPage
+        const size = response?.pageSize ?? Number(payload.pageSize || 50)
+        const requested = Number(payload.page || 1), page = response?.page ?? requested
+        if (!Array.isArray(response?.results) || !Number.isSafeInteger(response.rowCount) || response.rowCount < 0 ||
+          !Number.isSafeInteger(page) || page < 1 || !Number.isSafeInteger(size) || size < 1 || size > 800 ||
+          response.results.length > size || response.results.length > response.rowCount) throw new Error('词条列表分页数据无效，请重新载入')
+        const pageCount = Math.max(1, Math.ceil(response.rowCount / size))
+        const expected = Math.max(0, Math.min(size, response.rowCount - (page - 1) * size))
+        if ((page !== requested && !(requested > pageCount && page === pageCount)) || response.results.length !== expected) {
+          throw new Error('词条分页数据不完整或已发生变化，请重新载入')
+        }
+        const results = response.results.map(normalizeStringItem)
+        const file = payload.searchInCurrentFile === false ? 0 : payload.fileId
+        if (results.some(row => !validStringItem(row, payload.projectId) ||
+          (file && row.fileId && row.fileId !== file))) throw new Error('词条列表包含无效或不属于当前范围的记录，请重新载入')
+        if (new Set(results.map(row => row.id)).size !== results.length) throw new Error('词条分页包含重复记录，请重新载入')
+        return { ...response, page, pageSize: size, pageCount, results } as T
       }
       return data as T
     } finally { requestCount.value-- }
@@ -310,60 +367,102 @@ export function useEditor() {
     return Math.max(1, Math.ceil(Math.max(0, page.rowCount) / remoteStringPageSize(page, requestedPageSize)))
   }
   function sortFetchedStrings(rows: StringItem[], mode: string) {
-    const result = [...rows]
-    if (mode === 'key') return result.sort((a, b) => a.key.localeCompare(b.key) || a.id - b.id)
-    if (mode === 'updated') return result.sort((a, b) => (Date.parse(b.updatedAt || '') || 0) - (Date.parse(a.updatedAt || '') || 0) || b.id - a.id)
-    return result.sort((a, b) => b.original.length - a.original.length)
+    if (mode === 'key') return rows.sort((a, b) => a.key.localeCompare(b.key) || a.id - b.id)
+    if (mode === 'updated') {
+      return rows.map(row => ({ row, updated: Date.parse(row.updatedAt || '') || 0 }))
+        .sort((a, b) => b.updated - a.updated || b.row.id - a.row.id).map(entry => entry.row)
+    }
+    return rows.sort((a, b) => b.original.length - a.original.length)
   }
-  async function loadClientSortedFallback(sequence: number, preferredId?: number, retainedSelection?: StringItem, edge: 'first' | 'last' = 'first', clearTranslation = false) {
-    const query = { projectId: project.value.id, fileId: fileId.value, pageSize: 800, stage: stageFilter.value, text: search.value, searchMode: searchMode.value }
-    const first = await listPage({ ...query, page: 1 }, false)
-    if (sequence !== listSequence) return
-    const remotePageCount = remoteStringPageCount(first, query.pageSize)
-    if (!allFilesScope.value && first.rowCount > globalSortLimit) {
-      throw new Error(`单文件全局排序最多处理 ${globalSortLimit.toLocaleString()} 条词条；请先按状态或搜索缩小范围。`)
-    }
-    listProgress.value = `已读取 1 / ${remotePageCount} 页，正在兼容排序方式`
-    const fetched = new Map(first.results.map(item => [item.id, item]))
-    for (let currentPage = 2; currentPage <= remotePageCount; currentPage++) {
-      const data = await listPage({ ...query, page: currentPage }, false)
+  function listQuery() {
+    return { projectId: project.value.id, fileId: fileId.value, stage: stageFilter.value, text: search.value, searchMode: searchMode.value }
+  }
+  async function clientSortedPage(sequence: number, retained?: StringItem, force = false): Promise<StringPage | undefined> {
+    const key = sortedStringsQueryKey()
+    let all = !force && clientSortedStringsCache.value?.key === key ? clientSortedStringsCache.value.items : undefined
+    if (!all) {
+      const query = { ...listQuery(), pageSize: 800 }
+      const first = await listPage({ ...query, page: 1 }, false)
       if (sequence !== listSequence) return
-      for (const item of data.results) fetched.set(item.id, item)
-      listProgress.value = `已读取 ${currentPage} / ${remotePageCount} 页，正在整理排序`
+      if (!allFilesScope.value && first.rowCount > globalSortLimit) {
+        throw new Error(`单文件全局排序最多处理 ${globalSortLimit.toLocaleString()} 条词条，请先按状态或搜索缩小范围。`)
+      }
+      try {
+        const rows = await collectStringPages(first, page => listPage({ ...query, page }, false), () => sequence === listSequence,
+          (finished, count) => { listProgress.value = `已读取 ${finished} / ${count} 页，正在整理排序` })
+        if (!rows || sequence !== listSequence) return
+        all = sortFetchedStrings(rows, sort.value)
+      } catch (reason) {
+        if (sequence === listSequence) stopListRequests()
+        throw reason
+      }
+      clientSortedStringsCache.value = { key, items: all }
     }
-    const all = sortFetchedStrings([...fetched.values()], sort.value)
-    clientSortedStringsCache.value = { key: lengthStringsQueryKey(), items: all }
-    rowCount.value = all.length
-    pageCount.value = Math.max(1, Math.ceil(rowCount.value / pageSize.value))
-    if (retainedSelection) {
-      const index = all.findIndex(item => item.id === retainedSelection.id && item.project === retainedSelection.project)
-      if (index >= 0) page.value = Math.floor(index / pageSize.value) + 1
+    const size = pageSize.value, count = Math.max(1, Math.ceil(all.length / size))
+    let target = page.value
+    if (retained) {
+      const index = all.findIndex(item => item.id === retained.id && item.project === retained.project)
+      if (index >= 0) target = Math.floor(index / size) + 1
       else notice.value = '当前筛选结果不包含此前选中的词条。'
     }
-    page.value = Math.max(1, Math.min(page.value, pageCount.value))
-    items.value = all.slice((page.value - 1) * pageSize.value, page.value * pageSize.value)
-    if (sort.value === 'updated') updatedSortNeedsRefresh = false
-    const rows = visibleItems.value
-    choose(rows.find(item => item.id === preferredId) || (edge === 'last' ? rows.at(-1) : rows[0]) || null, clearTranslation)
+    target = Math.max(1, Math.min(target, count))
+    return { results: all.slice((target - 1) * size, target * size), page: target, pageCount: count, rowCount: all.length, pageSize: size }
+  }
+  async function remotePage(sequence: number, retained?: StringItem): Promise<StringPage | undefined> {
+    const query = listQuery(), size = pageSize.value
+    let target = page.value
+    if (retained) {
+      let offset = 0, found = false
+      const first = await listPage({ ...query, pageSize: 800, page: 1 })
+      if (sequence !== listSequence) return
+      if (!allFilesScope.value && first.rowCount > globalSortLimit) throw new Error(`定位原选中词条需要扫描超过 ${globalSortLimit.toLocaleString()} 条记录，请先缩小筛选范围。`)
+      const count = remoteStringPageCount(first, 800)
+      for (let number = 1; number <= count; number++) {
+        const data = number === 1 ? first : await listPage({ ...query, pageSize: 800, page: number })
+        if (sequence !== listSequence) return
+        listProgress.value = `正在定位所选词条：${number} / ${count} 页`
+        const match = data.results.findIndex(item => item.id === retained.id && item.project === retained.project)
+        if (match >= 0) {
+          found = true
+          target = Math.floor((offset + match) / size) + 1
+          const start = (target - 1) * size, end = Math.min(start + size, data.rowCount)
+          // A scan page can already contain the entire display page.
+          if (start >= offset && end <= offset + data.results.length && end > offset + match) {
+            return { results: data.results.slice(start - offset, end - offset), page: target, pageSize: size,
+              rowCount: data.rowCount, pageCount: Math.max(1, Math.ceil(data.rowCount / size)) }
+          }
+          break
+        }
+        offset += remoteStringPageSize(first, 800)
+      }
+      if (!found) notice.value = '当前筛选结果不包含此前选中的词条。'
+    }
+    const requested = await listPage({ ...query, page: target, pageSize: size })
+    if (sequence !== listSequence) return
+    const last = Math.max(1, requested.pageCount)
+    if (!requested.results.length && target > last) return listPage({ ...query, page: last, pageSize: size })
+    return requested
   }
   function choose(item: StringItem | null, clearTranslation = false) {
     ++selectionSequence
+    blankVerification = null
     detachedNeighbors.value = null
     changing = true
     translationDisplayCleared.value = false
     selected.value = item
     const draft = item ? drafts.value[draftKey(item)] : undefined
-    // An empty local draft must not hide a translation that still exists remotely.
-    // Keep the draft intact, but load the remote value as the editor baseline.
-    const blankDraft = !!draft && !draft.translation.trim()
+    // Only an explicit deletion may hide a remote translation. Legacy blank drafts
+    // carry no intent and must survive navigation until the user edits or discards them.
+    const blankDraft = !!draft && !draft.intentionalEmpty && !draft.translation.trim()
     const blankDraftWithRemoteTranslation = blankDraft && !!item?.translation.trim()
     const visibleDraft = blankDraft ? undefined : draft
     text.value = toParaTranzText(visibleDraft?.translation ?? item?.translation ?? '')
     editStage.value = visibleDraft?.stage ?? item?.stage ?? 0
     // A stage-0 list row can omit its translation; confirm blank entries by ID
     // before treating the editor as empty or allowing a blank submission.
-    if (item && item.stage === 0 && connected.value && sessionInfo.value.authenticated && !text.value.trim()) {
+    if (item && item.stage === 0 && !visibleDraft && connected.value && sessionInfo.value.authenticated && !text.value.trim()) {
       translationDisplayCleared.value = true
+      blankVerification = 'pending'
       draftStatus.value = '正在核对远端译文…'
       void confirmBlankUntranslatedItem(item, selectionSequence)
     // Clearing after submit must not hide the next entry's translation or prefilled draft.
@@ -379,9 +478,12 @@ export function useEditor() {
     scheduleTerms()
   }
   async function confirmBlankUntranslatedItem(item: StringItem, sequence: number) {
+    const previous = selected.value
+    const stillVerifying = () => sequence === selectionSequence && selected.value === previous && blankVerification === 'pending'
     try {
       const latest = await api<StringItem>('string', { projectId: item.project, stringId: item.id })
-      if (sequence !== selectionSequence || selected.value?.project !== item.project || selected.value.id !== item.id) return
+      if (!stillVerifying() || pendingFor(item)) return
+      blankVerification = null
 
       const index = items.value.findIndex(row => row.project === latest.project && row.id === latest.id)
       if (index >= 0) items.value[index] = latest
@@ -390,69 +492,100 @@ export function useEditor() {
       // Keep any typing the user started while the verification request was in flight.
       if (!translationDisplayCleared.value || text.value.trim()) return
       const draft = drafts.value[draftKey(latest)]
-      const blankDraft = !!draft && !draft.translation.trim()
+      const blankDraft = !!draft && !draft.intentionalEmpty && !draft.translation.trim()
       const visibleDraft = blankDraft ? undefined : draft
       changing = true
       text.value = toParaTranzText(visibleDraft?.translation ?? latest.translation ?? '')
       editStage.value = visibleDraft?.stage ?? latest.stage ?? 0
-      translationDisplayCleared.value = !text.value.trim()
+      translationDisplayCleared.value = !visibleDraft && !text.value.trim()
       draftStatus.value = text.value.trim()
         ? blankDraft ? '已显示远端译文（本地空草稿仍保留）' : visibleDraft ? '已恢复本地草稿' : '已加载远端译文'
         : '远端译文为空；译文框已清空'
       changing = false
     } catch {
-      if (sequence === selectionSequence && selected.value?.project === item.project && selected.value.id === item.id && translationDisplayCleared.value) {
+      if (stillVerifying() && translationDisplayCleared.value) {
+        blankVerification = 'failed'
         draftStatus.value = '远端译文读取失败，已阻止空提交'
       }
-    } finally {
-      changing = false
     }
   }
   function restoreClearedTranslation() {
     const item = selected.value
     if (!translationDisplayCleared.value || !item) return
+    if (blankVerification) {
+      error.value = blankVerification === 'pending' ? '正在核对远端译文，请稍后重试。' : '无法确认远端译文，请重新载入词条后再修改状态。'
+      return
+    }
     changing = true
     translationDisplayCleared.value = false
     const draft = drafts.value[draftKey(item)]
-    text.value = toParaTranzText(draft?.translation ?? item.translation ?? '')
-    editStage.value = draft?.stage ?? item.stage ?? 0
-    draftStatus.value = draft ? '已恢复本地草稿' : ''
+    const visible = draft?.intentionalEmpty || draft?.translation.trim() ? draft : undefined
+    text.value = toParaTranzText(visible?.translation ?? item.translation ?? '')
+    editStage.value = visible?.stage ?? item.stage ?? 0
+    draftStatus.value = visible ? '已恢复本地草稿' : ''
     changing = false
   }
-  async function persistDraft(item: StringItem, translation: string, stage: number, remove = false) {
+  // Publish only confirmed writes. Comparing inside the queue also coalesces
+  // an autosave and a navigation flush that arrive while the disk is busy.
+  async function persistDraft(item: StringItem, translation: string, stage: number, remove = false, onlyIf?: Draft | null) {
     translation = toParaTranzText(translation)
-    const accountId = sessionInfo.value.user?.id
+    const { user, connectionEpoch } = sessionInfo.value
+    const accountId = user?.id, generation = sessionGeneration, key = draftKey(item)
     if (!accountId) { draftStatus.value = '草稿保存失败：请先登录'; return false }
-    const key = draftKey(item)
-    const generation = ++draftGeneration
-    const draft = { translation, stage, updatedAt: new Date().toISOString() }
-    const previousDraft = drafts.value[key]
-    if (remove) delete drafts.value[key]; else drafts.value[key] = draft
-    try {
-      const write = async () => { await api('draft', { accountId, projectId: item.project, stringId: item.id, ...draft, remove }) }
-      const pending = draftWrites.then(write, write)
-      draftWrites = pending.catch(() => {})
-      await pending
-      if (generation === draftGeneration && selected.value?.id === item.id) draftStatus.value = remove ? '' : '草稿已保存到本地'
-      return true
-    } catch (reason) {
-      if (generation === draftGeneration) {
-        if (previousDraft) drafts.value[key] = previousDraft
-        else delete drafts.value[key]
-        if (selected.value?.project === item.project && selected.value.id === item.id) draftStatus.value = `草稿保存失败：${(reason as Error).message}`
+    const current = () => generation === sessionGeneration && sessionInfo.value.user?.id === accountId && sessionInfo.value.connectionEpoch === connectionEpoch
+    const write = async () => {
+      if (!current()) throw new Error('登录已变更，未写入草稿')
+      const previous = drafts.value[key]
+      // null means the entry had no draft when the prefill joined the queue.
+      // Cleanup of an older version is a no-op, but stale writes must fail.
+      if (onlyIf !== undefined && (previous ?? null) !== onlyIf) {
+        if (remove) return
+        throw new Error('本机草稿已变化，已跳过预填充')
       }
+      const intentionalEmpty = !translation.trim()
+      if (remove ? !previous : previous?.translation === translation && previous.stage === stage &&
+        (!intentionalEmpty || previous.intentionalEmpty)) return
+      const draft: Draft = { translation, stage, updatedAt: new Date().toISOString(), ...(intentionalEmpty && !remove ? { intentionalEmpty: true } : {}) }
+      await api('draft', {
+        accountId, expectedConnectionEpoch: connectionEpoch, projectId: item.project, stringId: item.id, ...draft, remove,
+        expectedDraftUpdatedAt: previous?.updatedAt ?? null, expectedDraftTranslation: previous?.translation ?? null, expectedDraftStage: previous?.stage ?? null,
+      })
+      if (!current()) return
+      if (drafts.value[key] !== previous) {
+        if (onlyIf && remove) return
+        throw new Error('本机草稿已变化，请重新载入词条并核对')
+      }
+      if (remove) delete drafts.value[key]
+      else drafts.value[key] = draft
+    }
+    const pending = draftWrites.then(write)
+    draftWrites = pending.catch(() => {})
+    try {
+      await pending
+      if (current() && draftKey() === key && (remove ? !drafts.value[key] && !dirty.value : text.value === translation && editStage.value === stage)) {
+        draftStatus.value = remove ? '' : '草稿已保存到本地'
+      }
+      return current()
+    } catch (reason) {
+      if (current() && draftKey() === key) draftStatus.value = `草稿保存失败：${(reason as Error).message}`
       return false
     }
   }
   async function savePrefillDraft(item: StringItem, translation: string, expectedDraftVersion?: string | null) {
     const normalized = toParaTranzText(translation), current = selected.value?.project === item.project && selected.value.id === item.id
+    const previous = drafts.value[draftKey(item)] ?? null
     if (expectedDraftVersion !== undefined &&
-      ((drafts.value[draftKey(item)]?.updatedAt ?? null) !== expectedDraftVersion ||
+      ((previous?.updatedAt ?? null) !== expectedDraftVersion ||
         (current && dirty.value) || !!item.translation.trim())) {
       throw new Error('翻译期间已有新的人工编辑或草稿，已跳过此词条')
     }
     const wasClean = current && !dirty.value
-    if (!await persistDraft(item, normalized, 0)) throw new Error(draftStatus.value || '本机草稿保存失败')
+    if (!await persistDraft(item, normalized, 0, false, previous)) {
+      if ((drafts.value[draftKey(item)] ?? null) !== previous) throw new Error('本机草稿已变化，已跳过预填充')
+      throw new Error(current && draftStatus.value || '本机草稿保存失败')
+    }
+    const draft = drafts.value[draftKey(item)]
+    if (!draft || draft.translation !== normalized || draft.stage !== 0) throw new Error('本地草稿已变化，已停止保存此词条')
     if (wasClean && selected.value?.project === item.project && selected.value.id === item.id && !dirty.value) {
       changing = true
       translationDisplayCleared.value = false
@@ -460,64 +593,95 @@ export function useEditor() {
       editStage.value = 0
       changing = false
     }
+    return draft
   }
-  async function savePrefillToParaTranz(item: StringItem, translation: string, expectedDraftVersion?: string | null) {
-    if (!connected.value || !sessionInfo.value.authenticated) throw new Error('请先登录 ParaTranz')
-    if ([9, -1].includes(item.stage)) throw new Error('此词条已锁定，无法保存')
-    const accountId = sessionInfo.value.user?.id
-    if (!accountId) throw new Error('请重新登录后提交')
-    const normalized = toParaTranzText(translation)
-    await savePrefillDraft(item, normalized, expectedDraftVersion)
-    const saved = await api<StringItem>('save', { projectId: item.project, stringId: item.id, translation: normalized, stage: 0,
-      expectedUserId: accountId, expectedUpdatedAt: item.updatedAt ?? null, expectedTranslation: item.translation,
-      expectedStage: item.stage, expectedOriginal: item.original })
-    const key = draftKey(item), sameSelection = selected.value?.project === item.project && selected.value.id === item.id
-    if (inCurrentScope(item)) {
-      const priorVisible = visibleItems.value
-      const priorVisibleIndex = priorVisible.findIndex(row => row.project === item.project && row.id === item.id)
-      if (sameSelection && stageFilter.value !== null && saved.stage !== stageFilter.value && priorVisibleIndex >= 0) {
-        detachedNeighbors.value = { previousId: priorVisible[priorVisibleIndex - 1]?.id, nextId: priorVisible[priorVisibleIndex + 1]?.id, index: priorVisibleIndex, page: page.value }
-      }
-      updateSortedViewAfterSave(sameSelection)
-      const index = items.value.findIndex(row => row.project === item.project && row.id === item.id)
-      const visibleIndex = visibleItems.value.findIndex(row => row.project === item.project && row.id === item.id)
-      if (index >= 0) {
-        if (stageFilter.value !== null && saved.stage !== stageFilter.value) {
-          if (sameSelection) detachedNeighbors.value = { previousId: visibleItems.value[visibleIndex - 1]?.id, nextId: visibleItems.value[visibleIndex + 1]?.id, index: visibleIndex, page: page.value }
-          items.value.splice(index, 1)
-          rowCount.value = Math.max(0, rowCount.value - 1)
-          pageCount.value = Math.max(1, Math.ceil(rowCount.value / pageSize.value))
-        } else items.value[index] = saved
-      }
+  function verifySaved(item: StringItem, saved: StringItem, translation: string, stage: number) {
+    if (!validStringItem(saved, item.project) || saved.id !== item.id ||
+      toParaTranzText(saved.translation) !== translation || saved.stage !== stage) {
+      throw new Error('ParaTranz 返回的词条、译文或状态与提交内容不一致，请重新读取并核对历史后再操作。')
+    }
+  }
+  function updateSavedRow(saved: StringItem, sameSelection: boolean, fallbackFileId = fileId.value) {
+    suggestionsCache.clear(); disputedStringsCache.clear()
+    if (!inCurrentScope(saved, fallbackFileId)) return
+    updateSortedViewAfterSave(saved, sameSelection)
+    const index = items.value.findIndex(row => row.project === saved.project && row.id === saved.id)
+    if (index < 0) return
+    const stages = advancedFilters.value.stages
+    if ((stageFilter.value === null || saved.stage === stageFilter.value) && (!stages.length || stages.includes(saved.stage))) {
+      items.value[index] = saved
+      return
     }
     if (sameSelection) {
-      const newerInput = toParaTranzText(text.value) !== normalized || editStage.value !== 0
-      selected.value = saved
-      if (newerInput) await persistDraft(saved, text.value, editStage.value)
-      else {
-        changing = true
-        translationDisplayCleared.value = false
-        text.value = normalized
-        editStage.value = 0
-        changing = false
-        if (drafts.value[key]?.translation === normalized) await persistDraft(saved, '', 0, true)
-      }
-    } else if (drafts.value[key]?.translation === normalized) await persistDraft(saved, '', 0, true)
-    if (updatedSortNeedsRefresh && sort.value === 'updated') {
-      updatedSortNeedsRefresh = false
-      await loadStrings(selected.value?.id)
+      const rows = visibleItems.value, at = rows.findIndex(row => row.id === saved.id)
+      detachedNeighbors.value = { previousId: rows[at - 1]?.id, nextId: rows[at + 1]?.id, index: at, page: page.value }
     }
+    items.value.splice(index, 1)
+    selectedIds.value = selectedIds.value.filter(id => id !== saved.id)
+    rowCount.value = Math.max(0, rowCount.value - 1)
+    pageCount.value = Math.max(1, Math.ceil(rowCount.value / pageSize.value))
+  }
+  function ownsPrefill(item: StringItem, draft: Draft) {
+    return drafts.value[draftKey(item)] === draft && draft.stage === 0 &&
+      (draftKey() !== draftKey(item) || (toParaTranzText(text.value) === draft.translation && editStage.value === draft.stage))
+  }
+  async function savePrefillToParaTranz(item: StringItem, draft: Draft, retry = false) {
+    if (!connected.value || !sessionInfo.value.authenticated) throw new Error('请先登录 ParaTranz')
+    if ([9, -1].includes(item.stage)) throw new Error('此词条已锁定，无法保存')
+    const accountId = sessionInfo.value.user?.id, connectionEpoch = sessionInfo.value.connectionEpoch
+    if (!accountId) throw new Error('请重新登录后提交')
+    const key = draftKey(item), translation = draft.translation
+    if (!ownsPrefill(item, draft)) throw new Error('预填充草稿已被修改，不再提交此词条')
+    // A lost acknowledgement can mean the first PUT succeeded. Only retry a
+    // write against the original remote version, never against intervening edits.
+    let saved: StringItem | undefined
+    if (retry) {
+      const latest = await api<StringItem>('string', { projectId: item.project, stringId: item.id })
+      if (!ownsPrefill(item, draft)) throw new Error('预填充草稿已被修改，不再提交此词条')
+      if (latest.id !== item.id || latest.project !== item.project || latest.original !== item.original) {
+        throw new Error('词条原文已变化，请重新读取后核对')
+      }
+      if (toParaTranzText(latest.translation) === translation && latest.stage === 0) saved = latest
+      else if (latest.translation !== item.translation || latest.stage !== item.stage || latest.updatedAt !== item.updatedAt) {
+        throw new Error('远端词条已变化，请重新读取后核对')
+      }
+    }
+    saved ??= await api<StringItem>('save', {
+      projectId: item.project, stringId: item.id, translation, stage: 0, rejectConflict: retry,
+      expectedUserId: accountId, expectedConnectionEpoch: connectionEpoch, expectedUpdatedAt: item.updatedAt ?? null,
+      expectedTranslation: item.translation, expectedStage: item.stage, expectedOriginal: item.original,
+      expectedDraftUpdatedAt: draft.updatedAt, expectedDraftTranslation: draft.translation, expectedDraftStage: draft.stage,
+    })
+    verifySaved(item, saved, translation, 0)
+    const sameSelection = draftKey() === key
+    updateSavedRow(saved, sameSelection, item.fileId)
+    if (sameSelection) selected.value = saved
+    if (ownsPrefill(item, draft)) {
+      if (!await persistDraft(saved, '', 0, true, draft)) throw new Error('译文已上传，但本地草稿清理失败')
+    } else if (sameSelection && dirty.value) {
+      if (!await persistDraft(saved, text.value, editStage.value)) throw new Error('译文已上传，但后续输入保存失败')
+    }
+    // Refresh the server-owned order once, after the prefill queue drains.
     return saved
   }
   async function flushDraft(strict = false) {
     clearTimeout(draftTimer)
-    if (!selected.value) return
-    if (translationDisplayCleared.value) { await draftWrites; return }
-    let persisted = true
-    if (dirty.value || pendingFor(selected.value)) persisted = await persistDraft(selected.value, text.value, editStage.value)
-    else if (drafts.value[draftKey()] && !pendingFor(selected.value)) persisted = await persistDraft(selected.value, '', 0, true)
+    const sequence = selectionSequence
     await draftWrites
-    if (strict && !persisted) throw new Error(draftStatus.value)
+    while (sequence === selectionSequence && selected.value && !translationDisplayCleared.value) {
+      const item = selected.value, translation = text.value, stage = editStage.value
+      const draft = drafts.value[draftKey(item)]
+      let persisted = true
+      if (dirty.value || (pendingFor(item) && (translation !== toParaTranzText(item.translation) || stage !== item.stage))) {
+        persisted = await persistDraft(item, translation, stage)
+      }
+      else if (!pendingFor(item) && draft && (draft.intentionalEmpty || draft.translation.trim())) {
+        persisted = await persistDraft(item, '', 0, true, draft)
+      }
+      if (strict && !persisted) throw new Error(draftStatus.value || '本地草稿保存失败')
+      if (translation === text.value && stage === editStage.value) break
+      clearTimeout(draftTimer)
+    }
   }
   async function select(item: StringItem, clearTranslation = false) {
     if (listBusy.value || initializing.value || reloadBusy.value || selected.value?.id === item.id) return
@@ -526,101 +690,70 @@ export function useEditor() {
     if (sequence !== selectionSequence || listBusy.value || initializing.value || reloadBusy.value) return
     choose(item, clearTranslation)
   }
+  function setSaveStage(stage: number) {
+    if (!selected.value || listBusy.value || initializing.value || reloadBusy.value || locked.value || ![0, 1, 2, 3, 5].includes(stage)) return
+    restoreClearedTranslation()
+    if (translationDisplayCleared.value) return
+    preferredStage = stage
+    editStage.value = stage
+  }
   function input(value: string) {
     if (listBusy.value || initializing.value || reloadBusy.value || locked.value) return
+    // Only an explicit status choice carries over, and only when editing a
+    // clean entry. Merely browsing must never create a new draft.
+    const usePreference = preferredStage !== null && !dirty.value && !drafts.value[draftKey()] && !submissionQueued()
     translationDisplayCleared.value = false
     text.value = toParaTranzText(value)
-    if (editStage.value === 0 && value.trim()) editStage.value = 1
+    if (usePreference && preferredStage !== null && value.trim()) editStage.value = preferredStage
+    else if (editStage.value === 0 && value.trim() && preferredStage !== 0) editStage.value = 1
     if (editStage.value === 1 && !value.trim()) editStage.value = 0
   }
   watch([text, editStage], () => {
     if (changing || !selected.value || translationDisplayCleared.value) return
     clearTimeout(draftTimer)
-    const item = selected.value, translation = text.value, stage = editStage.value
-    if (dirty.value || pendingFor(item)) {
-      draftStatus.value = '正在保存草稿…'
-      draftTimer = setTimeout(() => persistDraft(item, translation, stage), 450)
-    } else if (drafts.value[draftKey(item)] && !pendingFor(item)) {
-      draftTimer = setTimeout(() => persistDraft(item, '', 0, true), 450)
-    } else draftStatus.value = ''
+    const save = dirty.value || pendingFor(selected.value)
+    draftStatus.value = save ? '正在保存草稿…' : ''
+    // Reconcile with the latest input after any slow write, including undo to the remote value.
+    if (save || drafts.value[draftKey()]) draftTimer = setTimeout(() => { void flushDraft() }, 450)
   }, { flush: 'sync' })
 
-  async function loadStrings(preferredId?: number, retainedSelection?: StringItem, edge: 'first' | 'last' = 'first', clearTranslation = false, force = true) {
+  async function loadStrings(preferredId?: number, retainedSelection?: StringItem, edge: 'first' | 'last' | 'retain' | number = 'first', clearTranslation = false, force = true) {
+    // An explicit load already includes the current search. A pending timer
+    // must not start it again and reset a subsequent manual selection.
+    clearTimeout(searchTimer)
     const sequence = ++listSequence
     stopListRequests()
-    listBusy.value = false; listProgress.value = ''
-    try { await flushDraft(true) } catch (reason) { error.value = (reason as Error).message; return }
-    if (!connected.value || sequence !== listSequence) return
-    listBusy.value = true; listProgress.value = ''; error.value = ''; selectedIds.value = []
+    listBusy.value = true; listProgress.value = ''; error.value = ''
     try {
-      if (sort.value === 'length' || (!force && clientSortedStringsCache.value?.key === lengthStringsQueryKey())) {
-        const key = lengthStringsQueryKey()
-        let all = !force && clientSortedStringsCache.value?.key === key ? clientSortedStringsCache.value.items : undefined
-        if (!all) {
-          // ParaTranz has no original-length sort, so collect the filtered result and sort it locally.
-          clientSortedStringsCache.value = null
-          const remotePageSize = 800
-          const query = { projectId: project.value.id, fileId: fileId.value, pageSize: remotePageSize, stage: stageFilter.value, text: search.value, searchMode: searchMode.value }
-          const first = await listPage({ ...query, page: 1 })
-          if (sequence !== listSequence) return
-          const remotePageCount = remoteStringPageCount(first, remotePageSize)
-          if (!allFilesScope.value && first.rowCount > globalSortLimit) {
-            throw new Error(`单文件全局排序最多处理 ${globalSortLimit.toLocaleString()} 条词条；请先按状态或搜索缩小范围。`)
-          }
-          listProgress.value = `已读取 1 / ${remotePageCount} 页，正在按原文长度排序`
-          const fetched = new Map(first.results.map(item => [item.id, item]))
-          for (let currentPage = 2; currentPage <= remotePageCount; currentPage++) {
-            const data = await listPage({ ...query, page: currentPage })
-            if (sequence !== listSequence) return
-            for (const item of data.results) fetched.set(item.id, item)
-            listProgress.value = `已读取 ${currentPage} / ${remotePageCount} 页，正在整理排序`
-          }
-          all = sortFetchedStrings([...fetched.values()], sort.value)
-          clientSortedStringsCache.value = { key, items: all }
-        }
-        if (sequence !== listSequence) return
-        rowCount.value = all.length
-        pageCount.value = Math.max(1, Math.ceil(rowCount.value / pageSize.value))
-        if (retainedSelection) {
-          const index = all.findIndex(item => item.id === retainedSelection.id && item.project === retainedSelection.project)
-          if (index >= 0) page.value = Math.floor(index / pageSize.value) + 1
-          else notice.value = '当前筛选结果不包含此前选中的词条。'
-        }
-        page.value = Math.max(1, Math.min(page.value, pageCount.value))
-        items.value = all.slice((page.value - 1) * pageSize.value, page.value * pageSize.value)
+      await flushDraft(true)
+      if (!connected.value || sequence !== listSequence) return false
+      let data: StringPage | undefined
+      if (sort.value === 'length' || (!force && clientSortedStringsCache.value?.key === sortedStringsQueryKey())) {
+        data = await clientSortedPage(sequence, retainedSelection, force)
       } else {
-        if (retainedSelection) {
-          const query = { projectId: project.value.id, fileId: fileId.value, pageSize: 800, stage: stageFilter.value, text: search.value, searchMode: searchMode.value }
-          const first = await listPage({ ...query, page: 1 })
-          if (sequence !== listSequence) return
-          if (!allFilesScope.value && first.rowCount > globalSortLimit) throw new Error(`定位原选中词条需要扫描超过 ${globalSortLimit.toLocaleString()} 条记录；请先缩小筛选范围。`)
-          const remotePageCount = remoteStringPageCount(first, query.pageSize)
-          const actualRemotePageSize = remoteStringPageSize(first, query.pageSize)
-          let index = first.results.findIndex(item => item.id === retainedSelection.id && item.project === retainedSelection.project)
-          for (let remotePage = 2; index < 0 && remotePage <= remotePageCount; remotePage++) {
-            const data = await listPage({ ...query, page: remotePage })
-            if (sequence !== listSequence) return
-            listProgress.value = `正在定位所选词条：${remotePage} / ${remotePageCount} 页`
-            const match = data.results.findIndex(item => item.id === retainedSelection.id && item.project === retainedSelection.project)
-            if (match >= 0) index = (remotePage - 1) * actualRemotePageSize + match
-          }
-          if (index >= 0) page.value = Math.floor(index / pageSize.value) + 1
-          else notice.value = '当前筛选结果不包含此前选中的词条。'
+        try { data = await remotePage(sequence, retainedSelection) }
+        catch (reason) {
+          if (sequence !== listSequence || serviceErrorStatus(reason) !== 405 || !['key', 'updated'].includes(sort.value)) throw reason
+          data = await clientSortedPage(sequence, retainedSelection, true)
         }
-        const data = await listPage({ projectId: project.value.id, fileId: fileId.value, page: page.value, pageSize: pageSize.value, stage: stageFilter.value, text: search.value, searchMode: searchMode.value })
-        if (sequence !== listSequence) return
-        items.value = data.results; rowCount.value = data.rowCount; pageCount.value = Math.max(1, data.pageCount); page.value = data.page
       }
+      if (!data || sequence !== listSequence) return false
+      items.value = data.results; rowCount.value = data.rowCount; pageCount.value = Math.max(1, data.pageCount); page.value = data.page
+      selectedIds.value = []
+      displayedList = captureListControls()
       if (sort.value === 'updated') updatedSortNeedsRefresh = false
       const rows = visibleItems.value
-      choose(rows.find(item => item.id === preferredId) || (edge === 'last' ? rows.at(-1) : rows[0]) || null, clearTranslation)
+      if (edge !== 'retain') {
+        choose(rows.find(item => item.id === preferredId) || (edge === 'last' ? rows.at(-1) : rows[typeof edge === 'number' ? edge : 0]) || null, clearTranslation)
+      }
+      return true
     } catch (reason) {
-      if (sequence === listSequence && serviceErrorStatus(reason) === 405 && ['key', 'updated'].includes(sort.value)) {
-        try { await loadClientSortedFallback(sequence, preferredId, retainedSelection, edge, clearTranslation) }
-        catch (fallbackReason) { if (sequence === listSequence) error.value = (fallbackReason as Error).message }
-      } else if (sequence === listSequence) error.value = (reason as Error).message
-    }
-    finally { if (sequence === listSequence) { listBusy.value = false; listProgress.value = '' } }
+      if (sequence === listSequence) {
+        restoreDisplayedList()
+        error.value = (reason as Error).message
+      }
+      return false
+    } finally { if (sequence === listSequence) { listBusy.value = false; listProgress.value = '' } }
   }
   function cancelListLoad(silent = false) {
     if (!listBusy.value) return
@@ -628,22 +761,64 @@ export function useEditor() {
     stopListRequests()
     listBusy.value = false
     listProgress.value = ''
+    if (!silent) restoreDisplayedList()
     notice.value = silent ? '' : '已停止加载词条列表。'
+  }
+  let displayedList: ReturnType<typeof captureListControls> | undefined
+  function captureListControls() {
+    return {
+      projectId: project.value.id, fileId: fileId.value, page: page.value, size: pageSize.value,
+      stage: stageFilter.value, filters: cloneAdvancedFilters(advancedFilters.value),
+      search: search.value, mode: searchMode.value, sort: sort.value,
+    }
+  }
+  function restoreListControls(view: ReturnType<typeof captureListControls>) {
+    suppressFilterWatch = true
+    page.value = view.page; pageSize.value = view.size
+    stageFilter.value = view.stage; advancedFilters.value = view.filters
+    search.value = view.search; searchMode.value = view.mode; sort.value = view.sort
+    void nextTick(() => { suppressFilterWatch = false })
+  }
+  // A failed page or filter request must not relabel the rows still on screen.
+  function restoreDisplayedList() {
+    if (displayedList?.projectId === project.value.id && displayedList.fileId === fileId.value) restoreListControls(displayedList)
+  }
+  function checkpointView() {
+    const session = sessionGeneration, previous = captureListControls()
+    const previousFile = file.value, cache = clientSortedStringsCache.value
+    return () => {
+      if (session !== sessionGeneration) return
+      file.value = previousFile; fileId.value = previous.fileId; clientSortedStringsCache.value = cache
+      restoreListControls(previous)
+    }
   }
   async function bootstrap(projectId: number, newFileId: number, query?: { text: string; searchMode: 'key' | 'original'; item?: StringItem }) {
     if (!sessionInfo.value.authenticated || initializing.value && connected.value) return
     try { await flushDraft(true) } catch (reason) { error.value = (reason as Error).message; return }
+    const rollback = checkpointView(), session = sessionGeneration
+    const previous = { project: project.value, files: files.value, legacy: legacyDraftCount.value, drafts: drafts.value,
+      selected: selected.value, checked: selectedIds.value, ready: workspaceReady.value }
     clearAuxiliaryCache()
     clientSortedStringsCache.value = null
     initializing.value = true; error.value = ''
     try {
       const accountId = sessionInfo.value.user?.id
+      const scope = { accountId, projectId, expectedConnectionEpoch: sessionInfo.value.connectionEpoch }
+      const pendingKeys = new Set(pendingSubmissions.value.map(job => draftKey(job.item)))
       const [newProject, newFiles, localDrafts, legacy] = await Promise.all([
         api<ProjectInfo>('project', { projectId }), api<FileInfo[]>('files', { projectId }),
-        api<Record<string, Draft>>('drafts', { accountId }), api<{ count: number }>('legacyDrafts', { accountId, projectId }),
+        api<Record<string, Draft>>('drafts', scope), api<{ count: number; recovery?: string }>('legacyDrafts', scope),
       ])
       if (!newFiles.length) throw new Error('项目中没有可翻译的文件')
-      if (query?.item && !newFiles.some(entry => entry.id === newFileId)) throw new Error('目标文件不可用，无法定位词条')
+      if (newFileId !== 0 && !newFiles.some(entry => entry.id === newFileId)) throw new Error('目标文件不可用，无法定位词条')
+      // In-flight submissions can finish while a different project is opening.
+      // Keep their current version (or deletion), not an older IPC snapshot.
+      for (const key of pendingKeys) {
+        const current = drafts.value[key]
+        if (current) localDrafts[key] = current
+        else delete localDrafts[key]
+      }
+      ++fileRefreshSequence
       project.value = newProject; files.value = newFiles; drafts.value = localDrafts; legacyDraftCount.value = legacy.count
       advancedFilters.value = emptyAdvancedFilters()
       file.value = newFileId === 0 ? aggregateFile.value : newFiles.find(entry => entry.id === newFileId) || newFiles[0]!
@@ -651,23 +826,37 @@ export function useEditor() {
       if (aggregateMode.value) stageFilter.value = null
       clearTimeout(searchTimer); search.value = query?.text || ''; selectedIds.value = []
       if (query) { searchMode.value = query.searchMode; stageFilter.value = null }
-      localStorage.setItem('sckit-workspace', JSON.stringify({ projectId, fileId: file.value.id }))
-      await loadStrings(query?.item?.id, query?.item)
-      workspaceReady.value = !error.value
-    } catch (reason) { error.value = (reason as Error).message }
-    finally { initializing.value = false }
+      if (!await loadStrings(query?.item?.id, query?.item)) throw new Error(error.value || '打开文件已取消')
+      workspaceReady.value = true
+      if (legacy.recovery && legacy.recovery !== reportedRecovery) {
+        draftRecovery.value = reportedRecovery = legacy.recovery
+      }
+      rememberFile()
+    } catch (reason) {
+      if (session !== sessionGeneration) return
+      rollback()
+      project.value = previous.project; files.value = previous.files; drafts.value = previous.drafts; legacyDraftCount.value = previous.legacy
+      selectedIds.value = previous.checked; workspaceReady.value = previous.ready
+      if (selected.value !== previous.selected) choose(previous.selected)
+      error.value = (reason as Error).message
+    } finally { initializing.value = false }
+  }
+  function rememberFile() {
+    try { localStorage.setItem('sckit-workspace', JSON.stringify({ projectId: project.value.id, fileId: fileId.value })) }
+    catch { /* Storage availability does not determine whether a file opened. */ }
   }
   async function changeFile(id: number, recordHistory = true) {
     if (initializing.value || listBusy.value || id === fileId.value || (id !== 0 && !files.value.some(entry => entry.id === id))) return
     const previousLocation = recordHistory ? captureWorkspaceLocation() : null
     error.value = ''
     try { await flushDraft(true) } catch (reason) { error.value = (reason as Error).message; return }
+    const rollback = checkpointView()
     clientSortedStringsCache.value = null; fileId.value = id; file.value = id === 0 ? aggregateFile.value : files.value.find(entry => entry.id === id) || file.value
     if (aggregateMode.value) stageFilter.value = null
-    page.value = 1; await loadStrings()
-    if (error.value) return
+    page.value = 1
+    if (!await loadStrings()) { rollback(); return }
     rememberWorkspaceLocation(previousLocation, { projectId: project.value.id, fileId: id })
-    localStorage.setItem('sckit-workspace', JSON.stringify({ projectId: project.value.id, fileId: id }))
+    rememberFile()
   }
   async function openFile(projectId: number, id: number, recordHistory = true) {
     if (initializing.value || listBusy.value || reloadBusy.value) return false
@@ -682,11 +871,12 @@ export function useEditor() {
     rememberWorkspaceLocation(previousLocation, { projectId, fileId: id })
     return true
   }
+  let fileRefreshSequence = 0
   async function refreshFiles() {
     if (!connected.value) return
-    const projectId = project.value.id
+    const projectId = project.value.id, sequence = ++fileRefreshSequence, previous = files.value
     const refreshed = await api<FileInfo[]>('files', { projectId })
-    if (project.value.id !== projectId) return
+    if (sequence !== fileRefreshSequence || project.value.id !== projectId || files.value !== previous) return
     files.value = refreshed
     file.value = aggregateMode.value ? aggregateFile.value : refreshed.find(entry => entry.id === fileId.value) || file.value
   }
@@ -695,7 +885,7 @@ export function useEditor() {
     if (!connected.value || !sessionInfo.value.authenticated) throw new Error('请先登录 ParaTranz')
     const previousLocation = recordHistory ? captureWorkspaceLocation() : null
     reloadBusy.value = true; openingString = true; error.value = ''; notice.value = ''
-    advancedFilters.value = emptyAdvancedFilters()
+    const rollback = checkpointView()
     clearTimeout(searchTimer)
     try {
       const item = await api<StringItem>('string', { projectId, stringId })
@@ -706,21 +896,22 @@ export function useEditor() {
       if (!workspaceReady.value || project.value.id !== projectId) {
         await bootstrap(projectId, targetFileId, { text: item.key, searchMode: 'key', item })
         if (error.value) throw new Error(error.value)
+      } else {
+        const targetFile = files.value.find(entry => entry.id === targetFileId)
+        if (!targetFile) throw new Error('目标文件不可用，无法定位词条')
+        fileId.value = targetFileId; file.value = targetFile
+        advancedFilters.value = emptyAdvancedFilters()
+        clientSortedStringsCache.value = null
+        stageFilter.value = null; searchMode.value = 'key'; search.value = item.key; page.value = 1
+        await nextTick()
+        if (!await loadStrings(item.id, item)) throw new Error(error.value || '定位词条已取消')
       }
-      const targetFile = files.value.find(entry => entry.id === targetFileId)
-      if (!targetFile) throw new Error('目标文件不可用，无法定位词条')
-      fileId.value = targetFileId; file.value = targetFile
-      clientSortedStringsCache.value = null
-      // Search by key so a jump does not need to scan every page of a large file.
-      stageFilter.value = null; searchMode.value = 'key'; search.value = item.key; page.value = 1
-      await nextTick()
-      await loadStrings(item.id, item)
-      if (error.value) throw new Error(error.value)
       choose(item)
       rememberWorkspaceLocation(previousLocation, { projectId, fileId: targetFileId, stringId: item.id })
-      localStorage.setItem('sckit-workspace', JSON.stringify({ projectId, fileId: targetFileId }))
+      rememberFile()
       return true
-    } finally { openingString = false; reloadBusy.value = false }
+    } catch (reason) { rollback(); throw reason }
+    finally { openingString = false; reloadBusy.value = false }
   }
   async function openOccurrences(projectId: number, original: string) {
     if (initializing.value || listBusy.value || reloadBusy.value) return false
@@ -728,7 +919,7 @@ export function useEditor() {
     const query = original.trim()
     if (!query) throw new Error('请输入要查询的原文')
     if (new TextEncoder().encode(query).length > 1000) throw new Error('原文过长，请选择较短的片段查询（最多 1000 UTF-8 字节）')
-    const previousLocation = captureWorkspaceLocation()
+    const previousLocation = captureWorkspaceLocation(), rollback = checkpointView()
     reloadBusy.value = true; openingString = true; error.value = ''; notice.value = ''
     clearTimeout(searchTimer)
     try {
@@ -743,13 +934,14 @@ export function useEditor() {
         fileId.value = 0; file.value = aggregateFile.value
         stageFilter.value = null; searchMode.value = 'original'; search.value = query; page.value = 1
         await nextTick()
-        await loadStrings()
+        if (!await loadStrings()) throw new Error(error.value || '查询已取消')
       }
       if (error.value) throw new Error(error.value)
       rememberWorkspaceLocation(previousLocation)
-      localStorage.setItem('sckit-workspace', JSON.stringify({ projectId, fileId: 0 }))
+      rememberFile()
       return true
-    } finally { openingString = false; reloadBusy.value = false }
+    } catch (reason) { rollback(); throw reason }
+    finally { openingString = false; reloadBusy.value = false }
   }
   async function goBack() {
     const previous = navigationHistory.value.at(-1)
@@ -766,6 +958,7 @@ export function useEditor() {
       // Opening a linked string uses a temporary key search. Restore the exact
       // view the user came from before loading its original result page.
       openingString = true
+      const rollback = checkpointView()
       try {
         clearTimeout(searchTimer)
         error.value = ''
@@ -782,15 +975,20 @@ export function useEditor() {
         advancedFilters.value = cloneAdvancedFilters(previous.advancedFilters)
         clientSortedStringsCache.value = null
         await nextTick()
-        await loadStrings(previous.stringId, retained)
-        restored = project.value.id === previous.projectId && fileId.value === previous.fileId && !error.value
+        restored = await loadStrings(previous.stringId, retained)
+        if (!restored) rollback()
       } finally { openingString = false }
-      if (restored) localStorage.setItem('sckit-workspace', JSON.stringify({ projectId: previous.projectId, fileId: previous.fileId }))
+      if (restored) rememberFile()
     }
     if (restored) navigationHistory.value = navigationHistory.value.slice(0, -1)
     return restored
   }
-  function filter(stage: number | null) { advancedFilters.value.stages = []; stageFilter.value = stage; page.value = 1; loadStrings() }
+  function filter(stage: number | null) {
+    clearTimeout(searchTimer)
+    advancedFilters.value = { ...advancedFilters.value, stages: [] }
+    stageFilter.value = stage; page.value = 1
+    return loadStrings()
+  }
   function applyAdvancedFilters(filters: AdvancedStringFilters, nextSort = sort.value) {
     advancedFilters.value = cloneAdvancedFilters(filters)
     stageFilter.value = null
@@ -810,14 +1008,18 @@ export function useEditor() {
   }
   watch([search, searchMode], (_value, previous) => {
     clearTimeout(searchTimer)
-    if (initializing.value || openingString || suppressFilterWatch) return
+    if (!workspaceReady.value || initializing.value || openingString || suppressFilterWatch) return
     if (listBusy.value) cancelListLoad(true)
     const preserve = !search.value.trim() && !!previous?.[0] ? selected.value || undefined : undefined
     searchTimer = setTimeout(() => { page.value = 1; void loadStrings(preserve?.id, preserve) }, 350)
   })
   watch(sort, () => { if (openingString || suppressFilterWatch) return; page.value = 1; void loadStrings(selected.value?.id) })
-  async function paginate(newPage: number, edge: 'first' | 'last' = 'first', clearTranslation = false) { if (listBusy.value) return; page.value = Math.max(1, Math.min(newPage, pageCount.value)); await loadStrings(undefined, undefined, edge, clearTranslation, false) }
-  async function changePageSize(size: number) { pageSize.value = size; page.value = 1; await loadStrings(undefined, undefined, 'first', false, false) }
+  async function paginate(newPage: number, edge: 'first' | 'last' | number = 'first', clearTranslation = false) { if (listBusy.value) return; page.value = Math.max(1, Math.min(newPage, pageCount.value)); await loadStrings(undefined, undefined, edge, clearTranslation, false) }
+  async function changePageSize(size: number) {
+    if (listBusy.value || !Number.isSafeInteger(size) || size < 1 || size > 800 || size === pageSize.value) return
+    pageSize.value = size; page.value = 1
+    await loadStrings(undefined, undefined, 'first', false, false)
+  }
 
   async function loadTerms(force = false): Promise<void> {
     if (force) { auxiliaryCacheVersion.value++; termsCache.clear(); ++termsSequence; termsLoaded = false; termsRequest = undefined }
@@ -929,11 +1131,11 @@ export function useEditor() {
     let next = nextLocalItem.value
     if (!next && page.value < pageCount.value) {
       const cache = clientSortedStringsCache.value
-      if (cache?.key === lengthStringsQueryKey()) next = cache.items[page.value * pageSize.value]
-      else {
-        const data = await listPage({ projectId: project.value.id, fileId: fileId.value, page: page.value + 1, pageSize: pageSize.value, stage: stageFilter.value, text: search.value, searchMode: searchMode.value })
+      if (cache?.key === sortedStringsQueryKey()) next = cache.items[page.value * pageSize.value]
+      else if (sort.value !== 'length') {
+        const data = await listPage({ ...listQuery(), page: page.value + 1, pageSize: pageSize.value })
         if (!valid()) return
-        next = orderedItems(data.results)[0]
+        next = data.results[0]
       }
     }
     if (!next || !valid()) return
@@ -944,7 +1146,7 @@ export function useEditor() {
     ])
   }
   watch([selected, nextLocalItem, sort, page, pageSize, stageFilter, search, searchMode, fileId, listBusy, initializing, reloadBusy], scheduleNextPrefetch)
-  watch([connected, () => sessionInfo.value.authenticated, () => sessionInfo.value.user?.id, () => sessionInfo.value.mode], () => {
+  watch([connected, () => sessionInfo.value.authenticated, () => sessionInfo.value.user?.id, () => sessionInfo.value.mode, () => sessionInfo.value.connectionEpoch], () => {
     clearAuxiliaryCache()
     clientSortedStringsCache.value = null
   }, { flush: 'sync' })
@@ -979,7 +1181,10 @@ export function useEditor() {
   // Detail verification and save callbacks can replace a row without calling choose().
   watch([() => selected.value?.project, () => selected.value?.id, () => selected.value?.original],
     ([projectId, id, original], [oldProject, oldId, oldOriginal]) => {
-      if (id !== undefined && id === oldId && projectId === oldProject && original !== oldOriginal) scheduleSuggestions()
+      if (!changing && id !== undefined && id === oldId && projectId === oldProject && original !== oldOriginal) {
+        scheduleSuggestions()
+        scheduleTerms()
+      }
     }, { flush: 'sync' })
   function scheduleAux() {
     scheduleSuggestions()
@@ -990,27 +1195,54 @@ export function useEditor() {
   }
   watch(panel, () => { void loadAux(false) })
 
+  function activeSubmission(job: Submission) {
+    return job.session === sessionGeneration && job.accountId === sessionInfo.value.user?.id && job.connectionEpoch === sessionInfo.value.connectionEpoch
+  }
+  async function restoreListAfterSave() {
+    if (!workspaceReady.value || !connected.value || !sessionInfo.value.authenticated || listBusy.value || initializing.value || reloadBusy.value) return
+    if (updatedSortNeedsRefresh && sort.value === 'updated') {
+      // A delayed refresh must not navigate away from the user's latest edit.
+      await loadStrings(undefined, undefined, 'retain')
+    } else if (!items.value.length && (rowCount.value || page.value > pageCount.value)) {
+      // The submitted entry can remain open even after its status filters it
+      // out. Refill the list without replacing the editor or its undo history.
+      page.value = Math.min(page.value, pageCount.value)
+      if (displayedList) displayedList.page = page.value
+      await loadStrings(undefined, undefined, 'retain', false, false)
+    }
+  }
   function save(next = true, stage?: 2 | 5, clearTranslationAfterNext = false) {
     if (!connected.value || !sessionInfo.value.authenticated || !selected.value || listBusy.value || initializing.value || reloadBusy.value || locked.value) return
-    if (stage === 2 || stage === 5) editStage.value = stage
-    if (!dirty.value || submissionQueued()) { if (next) void move(1, clearTranslationAfterNext); return }
+    if (stage === 2 || stage === 5) {
+      restoreClearedTranslation()
+      if (translationDisplayCleared.value) return
+      editStage.value = stage
+    }
+    if (![0, 1, 2, 3, 5].includes(editStage.value)) { error.value = '请选择可提交的词条状态'; return }
+    if (submissionQueued()) return
+    if (!dirty.value) { if (next) void move(1, clearTranslationAfterNext); return }
     const accountId = sessionInfo.value.user?.id
     if (!accountId) { error.value = '请重新登录后提交'; return }
     const item = { ...selected.value }, translation = toParaTranzText(text.value)
-    // Resolve the exact displayed neighbor before queuing or updating the entry.
-    const following = next ? adjacentItem(1) : undefined
-    const submission: Submission = { id: ++submissionId, item, fileId: fileId.value, accountId, translation, stage: editStage.value }
+    const following = next ? adjacentItem(1) : undefined, sequence = selectionSequence
+    const submission: Submission = {
+      id: ++submissionId, item, fileId: fileId.value, accountId, translation, stage: editStage.value,
+      session: sessionGeneration, connectionEpoch: sessionInfo.value.connectionEpoch,
+    }
     clearTimeout(draftTimer)
-    // Capture and preserve this exact draft before leaving the entry. Upload never reads the next entry's editor state.
     const persisted = persistDraft(item, translation, submission.stage)
+      .then(ok => ok ? drafts.value[draftKey(item)] : undefined)
     pendingSubmissions.value.push(submission)
-    submissionQueue.push({ submission, persisted })
+    // Moving within a page only waits for local persistence. At a page boundary
+    // wait for the server to update the filtered result before computing the offset.
+    const advance = next && !following ? { sequence, clear: clearTranslationAfterNext } : undefined
+    submissionQueue.push({ submission, persisted, advance })
     submissionFailures.value = submissionFailures.value.filter(failure => failure.item.project !== item.project || failure.item.id !== item.id || failure.accountId !== accountId)
     notice.value = ''
-    if (next) {
-      if (following) choose(following, clearTranslationAfterNext)
-      else if (page.value < pageCount.value) { choose(null); void paginate(page.value + 1, 'first', clearTranslationAfterNext) }
-    }
+    if (following) void persisted.then(ok => {
+      if (ok && activeSubmission(submission) && sequence === selectionSequence && !listBusy.value && !reloadBusy.value &&
+        text.value === translation && editStage.value === submission.stage) choose(following, clearTranslationAfterNext)
+    })
     void processSubmissions()
   }
   async function processSubmissions() {
@@ -1019,69 +1251,54 @@ export function useEditor() {
     submissionProcessing.value = true
     try {
       while (submissionQueue.length) {
-        const { submission: job, persisted } = submissionQueue.shift()!
+        const { submission: job, persisted, advance } = submissionQueue.shift()!
         const key = draftKey(job.item), versionKey = `${job.accountId}/${key}`
+        let onDisk = false, shouldAdvance = false
         try {
-          if (!await persisted) throw new Error('本地草稿保存失败，未上传。请返回词条重试。')
-          if (!connected.value || !sessionInfo.value.authenticated || sessionInfo.value.user?.id !== job.accountId) throw new Error('登录已变更或过期，请使用原账号重新提交。本地草稿已保留。')
+          const submittedDraft = await persisted
+          onDisk = !!submittedDraft
+          if (!activeSubmission(job)) continue
+          if (!onDisk) throw new Error('本地草稿保存失败，未上传。请检查磁盘后重试。')
+          if (!connected.value || !sessionInfo.value.authenticated) throw new Error('登录已过期，请使用原账号重新提交。')
           const base = submittedVersions.get(versionKey) || job.item
           const saved = await api<StringItem>('save', { projectId: job.item.project, stringId: job.item.id,
-            translation: job.translation, stage: job.stage, expectedUserId: job.accountId,
+            translation: job.translation, stage: job.stage, expectedUserId: job.accountId, expectedConnectionEpoch: job.connectionEpoch,
             expectedUpdatedAt: base.updatedAt ?? null, expectedTranslation: base.translation, expectedStage: base.stage, expectedOriginal: base.original })
+          if (!activeSubmission(job)) continue
+          verifySaved(job.item, saved, job.translation, job.stage)
           if (saved.overwroteConflict) notice.value = `已覆盖 ${job.item.key || '#' + job.item.id} 的远端新修改。`
           submittedVersions.set(versionKey, saved)
-          // The saved translation can now be a suggestion for another entry.
-          suggestionsCache.clear(); disputedStringsCache.clear()
-          if (sessionInfo.value.user?.id === job.accountId) {
-            const sameSelection = selected.value?.project === job.item.project && selected.value.id === job.item.id
-            if (inCurrentScope(job.item, job.fileId)) {
-              const priorVisible = visibleItems.value
-              const priorVisibleIndex = priorVisible.findIndex(row => row.id === job.item.id)
-              if (sameSelection && stageFilter.value !== null && saved.stage !== stageFilter.value && priorVisibleIndex >= 0) {
-                detachedNeighbors.value = { previousId: priorVisible[priorVisibleIndex - 1]?.id, nextId: priorVisible[priorVisibleIndex + 1]?.id, index: priorVisibleIndex, page: page.value }
-              }
-              updateSortedViewAfterSave(sameSelection)
-              const index = items.value.findIndex(row => row.id === job.item.id)
-              const visibleIndex = visibleItems.value.findIndex(row => row.id === job.item.id)
-              if (index >= 0) {
-                if (stageFilter.value !== null && saved.stage !== stageFilter.value) {
-                  if (sameSelection) detachedNeighbors.value = { previousId: visibleItems.value[visibleIndex - 1]?.id, nextId: visibleItems.value[visibleIndex + 1]?.id, index: visibleIndex, page: page.value }
-                  items.value.splice(index, 1); rowCount.value = Math.max(0, rowCount.value - 1)
-                  pageCount.value = Math.max(1, Math.ceil(rowCount.value / pageSize.value))
-                } else items.value[index] = saved
-              }
-            }
-            // Update only the remote baseline; preserve newer typing and never change the current selection.
-            if (sameSelection) selected.value = saved
-            const draft = drafts.value[key]
-            const newerInput = sameSelection && (toParaTranzText(text.value) !== job.translation || editStage.value !== job.stage)
-            const newerSubmission = pendingSubmissions.value.some(other => other.id > job.id && other.item.project === job.item.project && other.item.id === job.item.id)
-            if (sameSelection) clearTimeout(draftTimer)
-            if (newerInput && selected.value) {
-              if (!await persistDraft(selected.value, text.value, editStage.value)) throw new Error('译文已上传，但后续编辑的草稿保存失败。请返回词条保存。')
-            }
-            else if (!newerSubmission && (sameSelection || (draft?.translation === job.translation && draft.stage === job.stage))) {
-              if (!await persistDraft(job.item, '', 0, true)) throw new Error('译文已上传，但本地草稿清理失败。请返回词条核对。')
-            }
+          const sameSelection = draftKey() === key
+          updateSavedRow(saved, sameSelection, job.fileId)
+          // Update only the remote baseline. A newer edit or a later job owns its own draft.
+          if (sameSelection) selected.value = saved
+          const draft = drafts.value[key]
+          const newerInput = sameSelection && (toParaTranzText(text.value) !== job.translation || editStage.value !== job.stage)
+          const newerSubmission = pendingSubmissions.value.some(other => other.id > job.id && draftKey(other.item) === key)
+          if (sameSelection) clearTimeout(draftTimer)
+          if (newerInput && selected.value) {
+            onDisk = await persistDraft(selected.value, text.value, editStage.value)
+            if (!onDisk) throw new Error('译文已上传，但后续编辑的草稿保存失败。请返回词条保存。')
+          } else if (!newerSubmission && draft && draft === submittedDraft) {
+            if (!await persistDraft(job.item, '', 0, true, draft)) throw new Error('译文已上传，但本地草稿清理失败。请返回词条核对。')
           }
+          shouldAdvance = sameSelection && !newerInput && !newerSubmission
         } catch (reason) {
-          if (!drafts.value[key]) {
-            const sameSelection = selected.value?.project === job.item.project && selected.value.id === job.item.id
-            await persistDraft(job.item, sameSelection ? text.value : job.translation, sameSelection ? editStage.value : job.stage)
-          }
-          submissionFailures.value.push({ ...job, message: (reason as Error).message })
+          // The exact draft was written before dispatch. Never recreate an old job
+          // in a different session or replace text typed after the failed write.
+          if (activeSubmission(job)) submissionFailures.value.push({ ...job, persisted: onDisk, message: (reason as Error).message })
         } finally {
           pendingSubmissions.value = pendingSubmissions.value.filter(other => other.id !== job.id)
-          if (!pendingSubmissions.value.some(other => other.item.project === job.item.project && other.item.id === job.item.id && other.accountId === job.accountId)) submittedVersions.delete(versionKey)
+          if (!pendingSubmissions.value.some(other => draftKey(other.item) === key && other.accountId === job.accountId)) submittedVersions.delete(versionKey)
+        }
+        if (shouldAdvance && advance && advance.sequence === selectionSequence && activeSubmission(job) && !dirty.value) {
+          await move(1, advance.clear)
         }
       }
     } finally {
       processingSubmissions = false
+      await restoreListAfterSave()
       submissionProcessing.value = false
-      if (updatedSortNeedsRefresh && sort.value === 'updated' && workspaceReady.value && connected.value && sessionInfo.value.authenticated) {
-        updatedSortNeedsRefresh = false
-        await loadStrings(selected.value?.id)
-      }
       scheduleNextPrefetch()
       if (workspaceReady.value && connected.value && sessionInfo.value.authenticated) void refreshFiles().catch(() => {})
     }
@@ -1091,39 +1308,45 @@ export function useEditor() {
     const failure = submissionFailures.value.find(job => job.id === id)
     if (!failure || listBusy.value || initializing.value || reloadBusy.value) return false
     if (!sessionInfo.value.authenticated || sessionInfo.value.user?.id !== failure.accountId) throw new Error('请先使用提交时的账号登录')
-    await flushDraft(true)
-    const preserved = drafts.value[draftKey(failure.item)] || { translation: failure.translation, stage: failure.stage, updatedAt: new Date().toISOString() }
-    if (!workspaceReady.value || project.value.id !== failure.item.project || fileId.value !== failure.fileId) {
-      await bootstrap(failure.item.project, failure.fileId)
-      if (error.value) throw new Error(error.value)
-    }
-    const sequence = selectionSequence
-    const data = await api<StringItem>('string', { projectId: failure.item.project, stringId: failure.item.id })
-    if (sequence !== selectionSequence || project.value.id !== failure.item.project || fileId.value !== failure.fileId || sessionInfo.value.user?.id !== failure.accountId) return false
-    const restored = drafts.value[draftKey(data)]
-    if (!restored || restored.updatedAt < preserved.updatedAt) drafts.value[draftKey(data)] = preserved
-    choose(data)
-    return true
+    reloadBusy.value = true
+    try {
+      await flushDraft(true)
+      if (!workspaceReady.value || project.value.id !== failure.item.project || fileId.value !== failure.fileId) {
+        await bootstrap(failure.item.project, failure.fileId)
+        if (error.value) throw new Error(error.value)
+      }
+      const sequence = selectionSequence
+      const data = await api<StringItem>('string', { projectId: failure.item.project, stringId: failure.item.id })
+      if (sequence !== selectionSequence || project.value.id !== failure.item.project || fileId.value !== failure.fileId || sessionInfo.value.user?.id !== failure.accountId) return false
+      // A newer draft or an explicit discard wins over the notification's old payload.
+      choose(data)
+      return true
+    } finally { reloadBusy.value = false }
   }
   async function move(direction: number, clearTranslation = false) {
     if (listBusy.value || initializing.value) return
     const target = adjacentItem(direction)
     if (target) await select(target, clearTranslation)
-    else if (direction > 0 && page.value < pageCount.value) await paginate(page.value + 1, 'first', clearTranslation)
+    else if (direction > 0) {
+      // Saves can shorten the current page. Rows from the next page shift
+      // into the resulting gaps, even when pageCount has just fallen to one.
+      const offset = (page.value - 1) * pageSize.value + visibleItems.value.length
+      if (offset < rowCount.value) await paginate(Math.floor(offset / pageSize.value) + 1, offset % pageSize.value, clearTranslation)
+    }
     else if (direction < 0 && page.value > 1) await paginate(page.value - 1, 'last')
   }
   async function reloadSelected() {
     if (!selected.value || !connected.value || reloadBusy.value || listBusy.value) return
     const item = selected.value
-    clearAuxiliaryCache()
-    reloadBusy.value = true
+    reloadBusy.value = true; error.value = ''; notice.value = ''
     try {
-      await flushDraft()
+      await flushDraft(true)
+      clearAuxiliaryCache()
       const data = await api<StringItem>('string', { projectId: item.project, stringId: item.id })
       if (selected.value?.id !== item.id || selected.value.project !== item.project) return
-      updateSortedViewAfterSave(true)
+      updateSortedViewAfterSave(data, true)
       const index = items.value.findIndex(item => item.id === data.id); if (index !== -1) items.value[index] = data
-      choose(data); notice.value = '已载入远端版本，本地草稿保留在编辑框'
+      choose(data); notice.value = drafts.value[draftKey(data)] ? '已载入远端版本，本地草稿已保留' : '已载入远端版本'
       if (updatedSortNeedsRefresh && sort.value === 'updated') {
         updatedSortNeedsRefresh = false
         await loadStrings(data.id)
@@ -1133,43 +1356,44 @@ export function useEditor() {
   }
   async function discardDraft() {
     if (!selected.value) return
-    clearTimeout(draftTimer); await persistDraft(selected.value, '', 0, true); choose(selected.value)
+    const item = selected.value, translation = text.value, stage = editStage.value
+    clearTimeout(draftTimer)
+    if (!await persistDraft(item, '', 0, true)) { error.value = draftStatus.value; return }
+    if (selected.value === item && text.value === translation && editStage.value === stage) choose(item)
   }
-  async function resetWorkspace() {
+  // Credentials have already changed here. All editor surfaces were flushed
+  // before the connection IPC, so teardown must perform no writes.
+  function resetWorkspace() {
+    ++sessionGeneration; ++listSequence; preferredStage = null
+    clearTimeout(draftTimer); clearTimeout(searchTimer); stopListRequests()
     clearAuxiliaryCache()
     clientSortedStringsCache.value = null
     updatedSortNeedsRefresh = false
-    navigationHistory.value = []
-    await flushDraft(true); connected.value = false; sessionInfo.value = { authenticated: false, mode: 'none' }
-    workspaceReady.value = false
+    navigationHistory.value = []; displayedList = undefined
+    submissionQueue.length = 0; pendingSubmissions.value = []; submissionFailures.value = []; submittedVersions.clear()
+    connected.value = false; workspaceReady.value = false
+    sessionInfo.value = { authenticated: false, mode: 'none' }
     items.value = []; project.value = emptyProject(); file.value = emptyFile(); files.value = []; drafts.value = {}; legacyDraftCount.value = 0
     fileId.value = 0; stageFilter.value = 0; search.value = ''; page.value = 1; rowCount.value = 0; pageCount.value = 1; error.value = ''; notice.value = ''; selectedIds.value = []; draftStatus.value = ''
+    listBusy.value = false; listProgress.value = ''; advancedFilters.value = emptyAdvancedFilters()
     choose(null)
   }
   async function restoreSession(session: SessionStatus) {
-    clearAuxiliaryCache()
-    await flushDraft(true)
-    navigationHistory.value = []
-    sessionInfo.value = session; connected.value = session.authenticated; workspaceReady.value = false
-    choose(null)
-    if (connected.value) drafts.value = await api<Record<string, Draft>>('drafts', { accountId: sessionInfo.value.user?.id })
+    resetWorkspace()
+    sessionInfo.value = session; connected.value = session.authenticated
+    // bootstrap() reads the current account's drafts together with the project.
   }
   function waitForSubmissions(): Promise<void> {
-    if (!pendingCount.value && !submissionProcessing.value) return Promise.resolve()
-    return new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => { stop(); reject(new Error('后台提交仍在进行，请稍后重试关闭')) }, 55_000)
-      const stop = watch([pendingCount, submissionProcessing], ([count, processing]) => {
-        if (count === 0 && !processing) { clearTimeout(timeout); stop(); resolve() }
-      }, { flush: 'post' })
-    })
+    return waitForIdle(() => pendingCount.value > 0 || submissionProcessing.value, '后台提交仍在进行，请稍后重试关闭')
   }
   async function claimLegacyDrafts() {
     const accountId = sessionInfo.value.user?.id, projectId = project.value.id
     if (!accountId || !projectId) return
     await flushDraft(true)
-    const result = await api<{ imported: number }>('claimLegacyDrafts', { accountId, projectId })
-    drafts.value = await api<Record<string, Draft>>('drafts', { accountId })
-    legacyDraftCount.value = (await api<{ count: number }>('legacyDrafts', { accountId, projectId })).count
+    const scope = { accountId, projectId, expectedConnectionEpoch: sessionInfo.value.connectionEpoch }
+    const result = await api<{ imported: number }>('claimLegacyDrafts', scope)
+    drafts.value = await api<Record<string, Draft>>('drafts', scope)
+    legacyDraftCount.value = (await api<{ count: number }>('legacyDrafts', scope)).count
     if (selected.value) choose(selected.value)
     notice.value = `已将 ${result.imported} 条旧草稿归入当前账号`
   }
@@ -1177,7 +1401,8 @@ export function useEditor() {
     if (exportBusy.value) return
     exportBusy.value = true
     try {
-    const data = selectedIds.value.length ? visibleItems.value.filter(item => selectedIds.value.includes(item.id)) : visibleItems.value
+    const checked = new Set(selectedIds.value)
+    const data = checked.size ? visibleItems.value.filter(item => checked.has(item.id)) : visibleItems.value
     const content = JSON.stringify(data.map(({ id, key, original, translation, stage, context }) => ({ id, key, original, translation, stage, context })), null, 2)
     const name = `sckit-${project.value.id}-${fileId.value}-page${page.value}.json`
     if (window.scKit) await window.scKit.exportData(content, name)
@@ -1220,58 +1445,44 @@ export function useEditor() {
         if (update.connectionEpoch !== undefined && update.connectionEpoch !== sessionInfo.value.connectionEpoch) return
         const saved = normalizeStringItem(update.item)
         if (!Number.isInteger(update.projectId) || !Number.isInteger(update.stringId) ||
-          saved?.project !== update.projectId || saved?.id !== update.stringId) return
+          !validStringItem(saved, update.projectId) || saved.id !== update.stringId) return
         const key = `${update.projectId}/${update.stringId}`
         const sameSelection = selected.value?.project === update.projectId && selected.value.id === update.stringId
         const editorWasClean = sameSelection && !dirty.value
         const previousDraft = drafts.value[key]
-        if (update.draftCleared) delete drafts.value[key]
-        if (inCurrentScope(saved)) {
-          const priorVisible = visibleItems.value
-          const priorVisibleIndex = priorVisible.findIndex(row => row.project === update.projectId && row.id === update.stringId)
-          if (sameSelection && stageFilter.value !== null && saved.stage !== stageFilter.value && priorVisibleIndex >= 0) {
-            detachedNeighbors.value = { previousId: priorVisible[priorVisibleIndex - 1]?.id, nextId: priorVisible[priorVisibleIndex + 1]?.id, index: priorVisibleIndex, page: page.value }
-          }
-          updateSortedViewAfterSave(sameSelection)
-          const index = items.value.findIndex(row => row.project === update.projectId && row.id === update.stringId)
-          const visibleIndex = visibleItems.value.findIndex(row => row.project === update.projectId && row.id === update.stringId)
-          if (index >= 0) {
-            if (stageFilter.value !== null && saved.stage !== stageFilter.value) {
-              if (sameSelection) detachedNeighbors.value = { previousId: visibleItems.value[visibleIndex - 1]?.id, nextId: visibleItems.value[visibleIndex + 1]?.id, index: visibleIndex, page: page.value }
-              items.value.splice(index, 1)
-              rowCount.value = Math.max(0, rowCount.value - 1)
-              pageCount.value = Math.max(1, Math.ceil(rowCount.value / pageSize.value))
-            } else items.value[index] = saved
-          }
-        }
+        // The editor may have written a new version between disk cleanup and
+        // this IPC notification. Only acknowledge the version actually removed.
+        const cleared = update.clearedDraft
+        const clearedCurrent = update.draftCleared && !!previousDraft && !!cleared &&
+          previousDraft.updatedAt === cleared.updatedAt && previousDraft.stage === cleared.stage &&
+          previousDraft.translation === cleared.translation
+        if (clearedCurrent) delete drafts.value[key]
+        updateSavedRow(saved, sameSelection)
         if (sameSelection) {
           selected.value = saved
-          if (editorWasClean || (update.draftCleared && toParaTranzText(text.value) === saved.translation && editStage.value === previousDraft?.stage)) {
+          if (editorWasClean || (clearedCurrent && toParaTranzText(text.value) === saved.translation && editStage.value === previousDraft.stage)) {
             changing = true
             translationDisplayCleared.value = false
             text.value = toParaTranzText(saved.translation)
             editStage.value = saved.stage
             changing = false
           }
-          draftStatus.value = update.draftPresent && !update.draftCleared ? 'MCP 已直接保存到 ParaTranz；本机草稿仍保留' : 'MCP 已直接保存到 ParaTranz'
+          draftStatus.value = drafts.value[key] ? 'MCP 已直接保存到 ParaTranz；本机草稿仍保留' : 'MCP 已直接保存到 ParaTranz'
         }
-        if (updatedSortNeedsRefresh && sort.value === 'updated' && workspaceReady.value && connected.value && sessionInfo.value.authenticated) {
-          updatedSortNeedsRefresh = false
-          void loadStrings(selected.value?.id)
-        }
-        suggestionsCache.clear(); disputedStringsCache.clear()
+        void restoreListAfterSave()
       })
+      const generation = sessionGeneration
       try {
         sessionInfo.value = await api<SessionStatus>('session')
         if (sessionInfo.value.authenticated) {
           await restoreSession(sessionInfo.value)
         }
-      } catch (reason) { error.value = (reason as Error).message }
+      } catch (reason) { if (generation === sessionGeneration) error.value = (reason as Error).message }
     }
     initializing.value = false
   })
   onBeforeUnmount(() => { window.scKit?.reportMcpWorkspaceContext(null); removeMcpDraftUpdate?.(); removeMcpRemoteSaved?.(); disposed = true; stopListRequests(); clearAuxiliaryCache(); clearTimeout(draftTimer); clearTimeout(searchTimer); ++auxSequence; ++historySequence; ++termsSequence; flushDraft() })
   const translationCacheState = { auxiliaryCacheVersion }
-  return { qualityTermExemptionPatterns, ...translationCacheState, desktop, connected, initializing, workspaceReady, project, file, files, sortedFiles, aggregateMode, allFilesScope, showSourceFile: allFilesScope, aggregateFile, stringFileName, items, visibleItems, selected, canGoBack, backNavigationTitle, text, editStage, stageFilter, search, searchMode, advancedFilters, applyAdvancedFilters, clearFilters, page, pageSize, pageCount, rowCount, fileId, sort, listBusy, listProgress, cancelListLoad, pendingCount, submissionFailures, error, notice, draftStatus, dirty, locked, issues, untranslated, selectedIds, panel, suggestions, suggestionsBusy, suggestionsError, terms, history, historyBusy, historyError, auxBusy, auxError, termsBusy, termsError, sessionInfo, drafts, legacyDraftCount, claimLegacyDrafts,
-    presence, presenceProjectId, presenceLoginBusy, loginPresence, requestCount, reloadBusy, exportBusy, api, input, select, loadStrings, bootstrap, changeFile, openFile, refreshFiles, openString, openOccurrences, goBack, filter, paginate, changePageSize, loadAux, loadTerms, loadSuggestions, loadHistory, termsFor, suggestionsFor, submissionQueued, dismissSubmission, openSubmission, save, move, reloadSelected, discardDraft, restoreClearedTranslation, savePrefillDraft, savePrefillToParaTranz, translationDisplayCleared, resetWorkspace, restoreSession, flushDraft, waitForSubmissions, exportPage }
+  return { qualityTermExemptionPatterns, ...translationCacheState, desktop, connected, initializing, workspaceReady, project, file, files, sortedFiles, aggregateMode, allFilesScope, showSourceFile: allFilesScope, aggregateFile, stringFileName, items, visibleItems, selected, canGoBack, backNavigationTitle, text, editStage, stageFilter, search, searchMode, advancedFilters, applyAdvancedFilters, clearFilters, page, pageSize, pageCount, rowCount, fileId, sort, listBusy, listProgress, cancelListLoad, pendingCount, submissionFailures, error, notice, draftStatus, dirty, locked, issues, untranslated, selectedIds, panel, suggestions, suggestionsBusy, suggestionsError, terms, history, historyBusy, historyError, auxBusy, auxError, termsBusy, termsError, sessionInfo, drafts, legacyDraftCount, draftRecovery, claimLegacyDrafts,
+    presence, presenceProjectId, presenceLoginBusy, loginPresence, requestCount, reloadBusy, exportBusy, api, input, setSaveStage, select, loadStrings, bootstrap, changeFile, openFile, refreshFiles, restoreListAfterSave, openString, openOccurrences, goBack, filter, paginate, changePageSize, loadAux, loadTerms, loadSuggestions, loadHistory, termsFor, suggestionsFor, submissionQueued, dismissSubmission, openSubmission, save, move, reloadSelected, discardDraft, restoreClearedTranslation, savePrefillDraft, ownsPrefill, savePrefillToParaTranz, translationDisplayCleared, resetWorkspace, restoreSession, flushDraft, waitForSubmissions, exportPage }
 }

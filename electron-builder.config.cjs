@@ -1,5 +1,7 @@
 const { URL } = require('node:url');
-const packageConfig = require('./package.json').build;
+// Without an explicit null, electron-builder infers a GitHub update feed from
+// package.json even when the local command specified --publish never.
+const packageConfig = { ...require('./package.json').build, publish: null };
 
 // The legacy glob used by asar can skip ignore rules in brace-containing roots.
 if (/[{}]/.test(__dirname) || /[{}]/.test(process.cwd())) {
@@ -11,7 +13,7 @@ if (input) {
   let base;
   try { base = new URL(input); }
   catch { throw new Error('SCKIT_UPDATE_URL must be an absolute HTTPS URL'); }
-  if (base.protocol !== 'https:' || base.hostname.toLowerCase() !== 'pulsar.42kit.com' || base.pathname !== '/' || base.username || base.password || base.search || base.hash) {
+  if (base.origin !== 'https://pulsar.42kit.com' || base.pathname !== '/' || base.username || base.password || base.search || base.hash) {
     throw new Error('SCKIT_UPDATE_URL must be the HTTPS origin https://pulsar.42kit.com');
   }
   const platform = process.env.CI_PLATFORM || ({ win32: 'win', darwin: 'mac', linux: 'linux' }[process.platform]);

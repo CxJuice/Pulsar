@@ -1,17 +1,17 @@
 <script setup lang="ts">
-import { ArrowLeft, ArrowRight, ChevronDown, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Copy, Undo2, Search, Filter, Check, CheckCheck, Circle, TriangleAlert, Settings2, Keyboard, BarChart3, BookOpen, ExternalLink, RefreshCw, Download, X, Minus, Square, Link, MoreHorizontal, TextCursorInput, WrapText, Cloud, Monitor, FolderOpen, Files, Languages, FoldVertical, UnfoldVertical } from 'lucide-vue-next'
-import { abbreviateText, stageLabels, displayDate, tokens } from '~/utils/text'
-import type { AppearanceSettings } from '~/utils/appearance'
+import { ArrowLeft, ArrowRight, ChevronDown, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Copy, Undo2, Search, Filter, TriangleAlert, Settings2, Keyboard, BarChart3, BookOpen, ExternalLink, RefreshCw, Download, X, Minus, Square, Link, MoreHorizontal, TextCursorInput, WrapText, Cloud, Monitor, FolderOpen, Files, Languages, FoldVertical, UnfoldVertical } from 'lucide-vue-next'
+import { stageLabels, displayDate, tokens } from '~/utils/text'
 import type { UnwrapNestedRefs } from 'vue'
-import type { LocalUnresolvedTerm, StringItem, StringPage, Term, TranslationSettings } from '~/types/editor'
+import type { Draft, LocalUnresolvedTerm, StringItem, StringPage, Term, TranslationSettings } from '~/types/editor'
 import { saveModes, type SaveMode } from '~/utils/saveModes'
 import { toEditorText, toParaTranzText } from '~/utils/translationText'
 import { searchHighlightParts } from '~/utils/searchHighlight'
-import { highlightTranslatedTerms, replaceSourceTerms, termTranslationAlternatives } from '~/utils/termHighlights'
-import { mergeLocalUnresolvedTerms, readLocalUnresolvedTerms } from '~/utils/localUnresolvedTerms'
+import { createTranslationHighlighter, replaceSourceTerms, termTranslationAlternatives } from '~/utils/termHighlights'
+import { isCommunityProject, mergeLocalUnresolvedTerms, readLocalUnresolvedTerms } from '~/utils/localUnresolvedTerms'
 import type { QualityLocation } from '~/utils/quality'
 import { resolveQualityLocation } from '~/utils/qualityPresentation'
 import { MAX_PREFILL_CONCURRENCY, normalizePrefillConcurrency, PrefillSaveQueue, runConcurrentPrefill } from '~/utils/batchPrefill'
+import { collectStringPages, ListRequestCoordinator } from '~/utils/listRequestCoordinator'
 import StringFilterDialog from './StringFilterDialog.vue'
 const props = defineProps<{ editor: UnwrapNestedRefs<ReturnType<typeof useEditor>> }>()
 const e = props.editor
@@ -20,7 +20,7 @@ const showConnection = toRef(navigation, 'showConnection'), showShortcuts = ref(
 const activeFilterCount = computed(() => {
   const filters = e.advancedFilters
   return Number(!!e.search.trim()) + Number(e.stageFilter !== null) + filters.conditions.filter(condition => condition.value !== '' || ['@=', '!@='].includes(condition.operator)).length +
-    Number(!!filters.filename.trim()) + Number(filters.stages.length > 0) + Number(!!filters.createdAtFrom || !!filters.createdAtTo) + Number(!!filters.updatedAtFrom || !!filters.updatedAtTo) +
+    Number(!!filters.filename.trim()) + Number(filters.fileLabels.length > 0) + Number(filters.stages.length > 0) + Number(!!filters.createdAtFrom || !!filters.createdAtTo) + Number(!!filters.updatedAtFrom || !!filters.updatedAtTo) +
     Number(!!filters.lastModifiedScope || filters.lastModifiedBy.length > 0) + Number(filters.translateBy.length > 0) + Number(filters.reviewBy.length > 0) +
     Number(!filters.searchInCurrentFile && e.fileId > 0) + Number(filters.ignoreCase) + Number(filters.includeHidden)
 })
@@ -34,48 +34,39 @@ const sortOptions = [{ value: 'default', label: '默认' }, { value: 'key', labe
 const pageSizeOptions = [50, 100, 200, 500].map(value => ({ value, label: `${value} / 页` }))
 const saveStageOptions = [0, 1, 2, 3, 5].map(value => ({ value, label: stageLabels[value]! }))
 const theme = inject<Ref<string>>('workspace-theme')!, showBreaks = ref(true), saveMode = ref<SaveMode>('next'), clearAfterSaveNext = ref(true)
-const saveStagePreference = useState<number | null>('sckit-save-stage-preference', () => null)
-watch([() => e.project.id, () => e.selected?.id], () => {
-  if (!e.selected) return
-  if (saveStagePreference.value === null) saveStagePreference.value = e.editStage
-  else if (e.editStage !== saveStagePreference.value) e.editStage = saveStagePreference.value
-}, { immediate: true })
 const termRecognitionEnabled = inject<Ref<boolean>>('workspace-term-recognition')!
 const termExemptionPatterns = inject<Ref<RegExp[]>>('workspace-term-exemption-patterns')!
 watchEffect(() => { e.qualityTermExemptionPatterns = termExemptionPatterns.value })
 const translationLayout = inject<Ref<'horizontal' | 'vertical'>>('workspace-translation-layout')!
-const appearance = inject<Ref<AppearanceSettings>>('workspace-appearance')!
-const listTextPreviews = computed(() => {
-  const { source, translation } = appearance.value.listTextLimits
-  return e.visibleItems.map(item => ({
-    source: abbreviateText(item.original.replace(/\r/g, ''), source),
-    translation: abbreviateText(item.translation, translation),
-  }))
-})
 const communityUnresolvedTerms = useState<LocalUnresolvedTerm[]>('sckit-community-unresolved-terms', () => [])
-watch(() => e.project.id, projectId => { communityUnresolvedTerms.value = readLocalUnresolvedTerms(projectId) }, { immediate: true })
-let archiveQuerySequence = 0
-let archiveSnapshotProject = '', archiveSnapshotLatestModifiedAt = ''
-watch([() => e.project.id, () => e.selected?.id], async ([projectId]) => {
+let archiveQuerySequence = 0, nextArchiveCheck = 0, archiveSnapshotLatestModifiedAt = ''
+watch(() => e.project.id, projectId => {
+  ++archiveQuerySequence
+  nextArchiveCheck = 0
+  archiveSnapshotLatestModifiedAt = ''
+  communityUnresolvedTerms.value = isCommunityProject(projectId) ? readLocalUnresolvedTerms(projectId) : []
+}, { immediate: true })
+watch([() => e.project.id, () => e.selected?.id], async ([projectId, stringId]) => {
+  // The archive belongs to the project, not the selected row. The glossary panel
+  // also supports an explicit refresh between these background checks.
+  if (!stringId || !isCommunityProject(projectId) || Date.now() < nextArchiveCheck) return
   const sequence = ++archiveQuerySequence
-  if (!String(projectId).includes('8340')) return
+  nextArchiveCheck = Date.now() + 30_000
   try {
     const result = await window.scKit?.fetchArchivedTranslationCandidates()
     if (sequence !== archiveQuerySequence || e.project.id !== projectId || !result?.ok || !result.data) return
     const latestModifiedAt = result.data.latestModifiedAt || ''
-    if (archiveSnapshotProject === String(projectId) && latestModifiedAt && archiveSnapshotLatestModifiedAt === latestModifiedAt && !result.data.changed) return
+    nextArchiveCheck = Date.now() + 300_000
+    if (latestModifiedAt && archiveSnapshotLatestModifiedAt === latestModifiedAt && !result.data.changed) return
     communityUnresolvedTerms.value = mergeLocalUnresolvedTerms(projectId, result.data.entries)
-    archiveSnapshotProject = String(projectId)
     archiveSnapshotLatestModifiedAt = latestModifiedAt
   } catch { /* Keep the last local archive snapshot available while offline. */ }
-})
+}, { immediate: true })
 watch(saveMode, value => { try { localStorage.setItem('sckit-save-mode', value) } catch { /* Keep the choice for this session. */ } })
 function changeSaveStage(stage: number) {
   if (e.locked || e.listBusy || e.initializing || e.reloadBusy) return
-  e.restoreClearedTranslation()
   typingGroupOpen = false
-  e.editStage = stage
-  saveStagePreference.value = stage
+  e.setSaveStage(stage)
   const mode = saveModes.find(option => option.id === saveMode.value)
   if (mode?.stage !== undefined && mode.stage !== stage) saveMode.value = 'next'
 }
@@ -152,10 +143,22 @@ watch(showBreaks, async (show, wasShowing) => {
 })
 const originalSearchQuery = computed(() => ['text', 'original'].includes(e.searchMode) ? e.search : '')
 const translationSearchQuery = computed(() => ['text', 'translation'].includes(e.searchMode) ? e.search : '')
-const translationHighlights = computed(() => highlightTranslatedTerms(translationText.value, termRecognitionEnabled.value ? e.terms : [], termExemptionPatterns.value).map(piece => ({ ...piece, searchParts: searchHighlightParts(piece.text, translationSearchQuery.value) })))
-const translationHighlightOffset = ref({ top: 0, left: 0 })
+const highlightTranslation = computed(() => createTranslationHighlighter(termRecognitionEnabled.value ? e.terms : [], termExemptionPatterns.value))
+const translationHighlights = computed(() => highlightTranslation.value(translationText.value).map(piece => ({ ...piece, searchParts: searchHighlightParts(piece.text, translationSearchQuery.value) })))
+const translationHighlightLayer = ref<HTMLElement>(), editorScroller = ref<HTMLElement>()
+// Reading every ancestor's scroll offsets after input forces synchronous layout.
+// Only these three elements scroll, and their scroll events already carry the change.
+const paneOffsets = new WeakMap<HTMLElement, { top: number; left: number }>()
+function rememberPaneOffset(event: Event) {
+  const node = event.currentTarget as HTMLElement
+  paneOffsets.set(node, { top: node.scrollTop, left: node.scrollLeft })
+}
 function syncTranslationHighlightScroll() {
-  translationHighlightOffset.value = { top: translationInput.value?.scrollTop || 0, left: translationInput.value?.scrollLeft || 0 }
+  const field = translationInput.value, layer = translationHighlightLayer.value
+  if (!field || !layer) return
+  const top = field.scrollTop, left = field.scrollLeft
+  paneOffsets.set(field, { top, left })
+  layer.style.transform = `translate(${-left}px, ${-top}px)`
 }
 function storedPanelLayout() {
   const defaults = { left: 47, right: 26.5, narrowLeft: 53 }
@@ -195,7 +198,8 @@ watch(batchPrefillConcurrency, value => {
 })
 const batchPrefillProgress = ref(0), batchPrefillTotal = ref(0), batchPrefillSkipped = ref(0)
 const batchPrefillSucceeded = ref(0), batchPrefillFailed = ref(0)
-const batchFailedItems = ref<StringItem[]>([]), batchRetryItems = ref<StringItem[] | null>(null)
+type FailedPrefill = { item: StringItem; draft?: Draft }
+const batchFailedItems = ref<FailedPrefill[]>([])
 const batchReport = ref<Array<{ key: string; id: number; status: 'saved' | 'failed' | 'skipped'; message?: string }>>([])
 let batchPrefillRun = 0
 const selectionContextMenu = ref<{ x: number; y: number; text: string; selected: string; word: string } | null>(null)
@@ -307,15 +311,14 @@ function updateCompactLayout() {
 }
 let editorObserver: ResizeObserver | undefined
 useLayoutMotion(workspace, narrow, ['.editor-panel', '.aux-panel'])
-const selectedAll = computed(() => e.visibleItems.length > 0 && e.visibleItems.every(item => e.selectedIds.includes(item.id)))
+const checkedIds = computed(() => new Set(e.selectedIds))
+const selectedAll = computed(() => e.visibleItems.length > 0 && e.visibleItems.every(item => checkedIds.value.has(item.id)))
 const availableTokens = computed(() => [...new Set(tokens(e.selected?.original || ''))])
 const progress = computed(() => e.file.total ? Math.round(e.file.translated / e.file.total * 100) : 0)
 const shortcuts = [ ['Ctrl + S', '按当前保存模式提交'], ['Ctrl + Enter', '按当前保存模式提交'], ['Tab', '编辑框中按当前模式提交'], ['Alt + Z / Ctrl + Z', '撤销译文编辑或填充'], ['Alt + Shift + Z / Ctrl + Y', '重做译文编辑或填充'], ['Alt + ↑ / ↓', '上一条 / 下一条'], ['Ctrl + 1', '翻译建议'], ['Ctrl + 2', '词条历史'], ['Ctrl + 4', '项目术语'], ['Ctrl + 5', '词条评论'], ['Ctrl + F', '搜索字符串'], ['Ctrl + Shift + F', '搜索历史翻译'] ]
 function captureTranslationScroll(field: HTMLTextAreaElement) {
-  const positions: { node: HTMLElement; top: number; left: number }[] = []
-  for (let node: HTMLElement | null = field; node; node = node.parentElement) {
-    positions.push({ node, top: node.scrollTop, left: node.scrollLeft })
-  }
+  const positions = [field, editorScroller.value, editingContent.value].flatMap(node =>
+    node ? [{ node, ...(paneOffsets.get(node) ?? { top: 0, left: 0 }) }] : [])
   return () => {
     for (const { node, top, left } of positions) {
       node.scrollTop = top
@@ -333,21 +336,19 @@ const undoEdits: TranslationEdit[] = [], redoEdits: TranslationEdit[] = []
 let pendingInput: TranslationSnapshot | undefined, compositionStart: TranslationSnapshot | undefined
 let writingTranslation = false, typingGroupOpen = false
 function canEditTranslation() { return !!e.selected && !e.locked && !e.listBusy && !e.initializing && !e.reloadBusy }
+const prefillPages = new ListRequestCoordinator(id => { void window.scKit?.cancelRequest?.(id) })
 async function loadAllUntranslated(projectId: number, fileId: number, run: number) {
-  const pageSize = 800
-  const first = await e.api<StringPage>('strings', { projectId, fileId, page: 1, pageSize, stage: 0 })
-  const result = [...first.results]
-  for (let page = 2; page <= first.pageCount; page++) {
-    if (run !== batchPrefillRun || batchStopRequested.value) throw new Error('翻译已停止。')
-    const next = await e.api<StringPage>('strings', { projectId, fileId, page, pageSize, stage: 0 })
-    result.push(...next.results)
-  }
-  return result.filter(item => item.stage === 0)
+  const read = (page: number) => prefillPages.run(id => e.api<StringPage>('strings', { projectId, fileId, page, pageSize: 800, stage: 0 }, id))
+  try {
+    const rows = await collectStringPages(await read(1), read, () => run === batchPrefillRun && !batchStopRequested.value)
+    return rows?.filter(item => item.stage === 0) ?? []
+  } finally { prefillPages.cancelAll() }
 }
-function entryHasPrefill(item: StringItem) {
+function entryHasPrefill(item: StringItem, retryDraft?: Draft) {
+  if (retryDraft) return !e.ownsPrefill(item, retryDraft)
   const localDraft = e.drafts[`${item.project}/${item.id}`]
   const isCurrentDirty = e.selected?.project === item.project && e.selected.id === item.id && e.dirty
-  return !!item.translation.trim() || !!localDraft?.translation.trim() || isCurrentDirty
+  return !!item.translation.trim() || !!localDraft || isCurrentDirty
 }
 function openBatchPrefill() {
   if (!e.connected || batchPrefillBusy.value) return
@@ -357,19 +358,36 @@ function openBatchPrefill() {
   batchPrefillProgress.value = 0
   batchPrefillTotal.value = 0
   batchPrefillSkipped.value = 0
-  batchPrefillSucceeded.value = 0; batchPrefillFailed.value = 0; batchFailedItems.value = []; batchRetryItems.value = null; batchReport.value = []
+  batchPrefillSucceeded.value = 0; batchPrefillFailed.value = 0; batchFailedItems.value = []; batchReport.value = []
   showBatchPrefill.value = true
 }
 function stopBatchPrefill(message = '') {
   if (!batchPrefillBusy.value) return
   batchStopRequested.value = true
+  prefillPages.cancelAll()
   auxiliaryPanel.value?.cancelPrefillTranslation()
   batchPrefillError.value = message || (batchPrefillSaving.value ? '已收到停止请求；当前条目保存完成后将停止。' : '正在停止翻译…')
 }
-watch([() => e.project.id, () => e.fileId, () => e.connected, () => e.sessionInfo.user?.id], () => {
+watch([() => e.project.id, () => e.fileId, () => e.connected, () => e.sessionInfo.user?.id, () => e.sessionInfo.connectionEpoch], () => {
   if (batchPrefillBusy.value) stopBatchPrefill('连接或当前文件已变化，批量预填充已停止。')
+  showBatchPrefill.value = false; batchFailedItems.value = []; batchReport.value = []
 })
-async function startBatchPrefill() {
+let runningBatch: Promise<void> | undefined
+function startBatchPrefill(retryItems?: FailedPrefill[]) {
+  if (runningBatch) return runningBatch
+  runningBatch = runBatchPrefill(retryItems).finally(() => { runningBatch = undefined })
+  return runningBatch
+}
+const registerCloseFlusher = inject<(flush: () => Promise<void>) => () => void>('workspace-close-flusher')
+const removeBatchFlusher = registerCloseFlusher?.(async () => {
+  if (!runningBatch) return
+  const failedBefore = batchPrefillFailed.value
+  stopBatchPrefill()
+  await runningBatch
+  if (batchPrefillFailed.value > failedBefore) throw new Error('停止预填充时有词条保存失败，请先核对批量翻译结果。')
+})
+onBeforeUnmount(() => removeBatchFlusher?.())
+async function runBatchPrefill(retryItems?: FailedPrefill[]) {
   if (batchPrefillBusy.value) return
   if (!e.connected || !e.sessionInfo.authenticated) { batchPrefillError.value = '请先登录 ParaTranz 并打开项目。'; return }
   if (!auxiliaryPanel.value?.canPrefillTranslation) { batchPrefillError.value = '请在设置中启用 API 或 AI 翻译模式后再开始。'; return }
@@ -377,12 +395,11 @@ async function startBatchPrefill() {
   if (auxiliaryPanel.value.translationBusy) { batchPrefillError.value = '侧栏翻译正在进行，请先停止当前翻译。'; return }
   const panel = auxiliaryPanel.value
   const run = ++batchPrefillRun, projectId = e.project.id, fileId = e.fileId, accountId = e.sessionInfo.user?.id
-  const destination = batchPrefillDestination.value
+  const destination = batchPrefillDestination.value, epoch = e.sessionInfo.connectionEpoch
+  const retries = new Map(retryItems?.map(({ item, draft }) => [item.id, draft]))
   batchPrefillConcurrency.value = normalizePrefillConcurrency(batchPrefillConcurrency.value)
   const concurrency = batchPrefillConcurrency.value
-  const canContinue = () => run === batchPrefillRun && !batchStopRequested.value && e.connected && e.sessionInfo.authenticated && e.sessionInfo.user?.id === accountId && e.project.id === projectId && e.fileId === fileId
-  const retryItems = batchRetryItems.value
-  batchRetryItems.value = null
+  const canContinue = () => run === batchPrefillRun && !batchStopRequested.value && e.connected && e.sessionInfo.authenticated && e.sessionInfo.user?.id === accountId && e.sessionInfo.connectionEpoch === epoch && e.project.id === projectId && e.fileId === fileId
   batchPrefillBusy.value = true
   batchStopRequested.value = false
   batchPrefillError.value = ''
@@ -395,14 +412,19 @@ async function startBatchPrefill() {
     await e.flushDraft(true)
     if (!canContinue()) return
     let sourceItems: StringItem[]
-    if (retryItems) sourceItems = retryItems.map(item => ({ ...item }))
+    if (retryItems) sourceItems = retryItems.map(({ item }) => ({ ...item }))
     else if (batchPrefillScope.value === 'selected') {
-      sourceItems = e.visibleItems.filter(item => e.selectedIds.includes(item.id)).map(item => ({ ...item }))
+      const selected = new Set(e.selectedIds)
+      sourceItems = e.visibleItems.filter(item => selected.has(item.id)).map(item => ({ ...item }))
     } else sourceItems = await loadAllUntranslated(projectId, fileId, run)
     if (!canContinue()) return
-    const targets = sourceItems.filter(item => ![9, -1].includes(item.stage) && !!item.original.trim() && !entryHasPrefill(item))
+    const targets: StringItem[] = []
+    for (const item of sourceItems) {
+      if ([9, -1].includes(item.stage) || !item.original.trim() || entryHasPrefill(item, retries.get(item.id))) {
+        batchReport.value.push({ key: item.key, id: item.id, status: 'skipped' })
+      } else targets.push(item)
+    }
     batchPrefillSkipped.value = sourceItems.length - targets.length
-    for (const item of sourceItems.filter(item => !targets.includes(item))) batchReport.value.push({ key: item.key, id: item.id, status: 'skipped' })
     batchPrefillTotal.value = targets.length
     if (!targets.length) {
       batchPrefillError.value = sourceItems.length ? '所选范围内没有可翻译条目；已有译文、本机草稿或未保存编辑的条目已跳过。' : '所选范围内没有条目。'
@@ -412,29 +434,34 @@ async function startBatchPrefill() {
     await runConcurrentPrefill(targets, concurrency, async item => {
       if (!canContinue()) return
       let savingStarted = false
+      const retryDraft = retries.get(item.id)
+      let generatedDraft = retryDraft
       const recordFailure = (reason: unknown) => {
         if (run !== batchPrefillRun || (!canContinue() && !savingStarted)) return
         const message = `${item.key || item.id}: ${(reason as Error)?.message || '失败'}`
-        batchFailedItems.value.push(item); batchPrefillFailed.value++
+        batchFailedItems.value.push({ item, draft: generatedDraft }); batchPrefillFailed.value++
         batchReport.value.push({ key: item.key, id: item.id, status: 'failed', message })
         batchPrefillProgress.value++
       }
       try {
         const draftVersion = e.drafts[`${item.project}/${item.id}`]?.updatedAt ?? null
-        if (entryHasPrefill(item)) { batchPrefillSkipped.value++; batchReport.value.push({ key: item.key, id: item.id, status: 'skipped' }); batchPrefillProgress.value++; return }
-        const translated = await panel.translateEntryForPrefill(item)
+        if (entryHasPrefill(item, retryDraft)) { batchPrefillSkipped.value++; batchReport.value.push({ key: item.key, id: item.id, status: 'skipped' }); batchPrefillProgress.value++; return }
+        const translation = retryDraft?.translation ?? (await panel.translateEntryForPrefill(item)).text
         if (!canContinue()) return
         await saves.enqueue(async () => {
           if (!canContinue()) return
           try {
-            if (entryHasPrefill(item)) { batchPrefillSkipped.value++; batchReport.value.push({ key: item.key, id: item.id, status: 'skipped' }); batchPrefillProgress.value++; return }
+            if (entryHasPrefill(item, retryDraft)) { batchPrefillSkipped.value++; batchReport.value.push({ key: item.key, id: item.id, status: 'skipped' }); batchPrefillProgress.value++; return }
             savingStarted = true
             batchPrefillSaving.value = true
             let overwroteConflict = false
             try {
-              const saved = destination === 'paratranz' ? await e.savePrefillToParaTranz(item, translated.text, draftVersion) : undefined
-              overwroteConflict = !!saved?.overwroteConflict
-              if (destination !== 'paratranz') await e.savePrefillDraft(item, translated.text, draftVersion)
+              generatedDraft = retryDraft ?? await e.savePrefillDraft(item, translation, draftVersion)
+              if (destination === 'paratranz') {
+                if (!canContinue()) return
+                const saved = await e.savePrefillToParaTranz(item, generatedDraft, !!retryDraft)
+                overwroteConflict = !!saved.overwroteConflict
+              }
             } finally { batchPrefillSaving.value = false }
             batchPrefillSucceeded.value++
             batchReport.value.push({ key: item.key, id: item.id, status: 'saved', message: overwroteConflict ? '已覆盖远端新修改' : undefined })
@@ -445,7 +472,10 @@ async function startBatchPrefill() {
     }, () => !canContinue())
     await saves.drain()
     if (!canContinue()) return
-    if (destination === 'paratranz') await e.refreshFiles().catch(() => {})
+    if (destination === 'paratranz') {
+      await Promise.all([e.restoreListAfterSave(), e.refreshFiles().catch(() => {})])
+      if (!canContinue()) return
+    }
     const overwritten = batchReport.value.filter(row => row.message === '已覆盖远端新修改').length
     batchPrefillError.value = `已处理 ${batchPrefillProgress.value} / ${batchPrefillTotal.value} 条：成功 ${batchPrefillSucceeded.value}、失败 ${batchPrefillFailed.value}、跳过 ${batchPrefillSkipped.value} 条` +
       (overwritten ? `；其中 ${overwritten} 条覆盖了远端新修改。` : '。')
@@ -463,8 +493,7 @@ async function startBatchPrefill() {
 }
 function retryBatchFailures() {
   if (!batchFailedItems.value.length || batchPrefillBusy.value) return
-  batchRetryItems.value = [...batchFailedItems.value]
-  void startBatchPrefill()
+  void startBatchPrefill([...batchFailedItems.value])
 }
 async function exportBatchReport() {
   const content = JSON.stringify({ projectId: e.project.id, fileId: e.fileId, results: batchReport.value }, null, 2)
@@ -486,7 +515,6 @@ function writeTranslation(value: string) {
   writingTranslation = true
   try {
     e.input(value)
-    if (e.selected) saveStagePreference.value = e.editStage
   } finally { writingTranslation = false }
 }
 function resetTranslationHistory() {
@@ -497,7 +525,7 @@ function resetTranslationHistory() {
 }
 // A reload/discard can replace the text without changing the entry ID. Background
 // saves only update its remote baseline, so they do not invalidate this history.
-watch(() => [e.project.id, e.selected?.id, e.text], () => {
+watch([() => e.project.id, () => e.selected?.id, () => e.text], () => {
   if (!writingTranslation) resetTranslationHistory()
 }, { flush: 'sync' })
 function recordTranslationEdit(before: TranslationSnapshot, after: TranslationSnapshot, kind: string) {
@@ -556,7 +584,6 @@ function undoTranslation(redo = false) {
   writeTranslation(snapshot.text)
   if (restoreStage) {
     e.editStage = snapshot.stage
-    if (e.selected) saveStagePreference.value = e.editStage
   }
   target.push(edit)
   pendingInput = undefined; typingGroupOpen = false
@@ -650,11 +677,17 @@ async function locateQuality(location: QualityLocation) {
   } finally { mirror.remove() }
 }
 function toggleAll() { e.selectedIds = selectedAll.value ? [] : e.visibleItems.map(item => item.id) }
-function toggleSelected(id: number) { e.selectedIds = e.selectedIds.includes(id) ? e.selectedIds.filter(value => value !== id) : [...e.selectedIds, id] }
-function toggleTheme() { theme.value = theme.value === 'light' ? 'dark' : 'light'; localStorage.setItem('sckit-theme', theme.value); showMenu.value = false }
+function toggleSelected(id: number) { e.selectedIds = checkedIds.value.has(id) ? e.selectedIds.filter(value => value !== id) : [...e.selectedIds, id] }
+function toggleTheme() {
+  theme.value = theme.value === 'light' ? 'dark' : 'light'
+  try { localStorage.setItem('sckit-theme', theme.value) }
+  catch { e.error = '主题已切换，本次选择无法保存在本机。' }
+  showMenu.value = false
+}
 async function disconnect() { await navigation.disconnect(); showMenu.value = false }
 function openString() { if (e.selected) window.scKit?.openExternal(`https://paratranz.cn/projects/${e.project.id}/strings?id=${e.selected.id}`) }
 function keydown(event: KeyboardEvent) {
+  if (event.isComposing || compositionStart || event.keyCode === 229) return
   if (document.querySelector('.concordance-dialog')) { if ((event.ctrlKey || event.metaKey) && ['s', 'Enter'].includes(event.key)) event.preventDefault(); return }
   if (showBatchPrefill.value) { if (event.key === 'Escape') batchPrefillBusy.value ? stopBatchPrefill() : closeBatchPrefill(); return }
   if (showConnection.value || showShortcuts.value || showOverview.value) { if (event.key === 'Escape') { showShortcuts.value = false; showOverview.value = false } return }
@@ -664,20 +697,21 @@ function keydown(event: KeyboardEvent) {
   const otherInput = target?.closest('input, textarea, [contenteditable]:not([contenteditable="false"]), [role="textbox"]') && target !== translationInput.value
   const altUndo = event.altKey && !event.ctrlKey && !event.metaKey && key === 'z' && !otherInput
   const editorUndo = target === translationInput.value && !event.altKey && (event.ctrlKey || event.metaKey) && ['z', 'y'].includes(key)
-  if (!event.defaultPrevented && !event.isComposing && (altUndo || editorUndo)) {
+  if (!event.defaultPrevented && (altUndo || editorUndo)) {
     event.preventDefault(); undoTranslation(key === 'y' || event.shiftKey); return
   }
-  if (!event.isComposing && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') { event.preventDefault(); void submitSelectedMode(); return }
-  if (!event.isComposing && (event.ctrlKey || event.metaKey) && event.key === 'Enter') { event.preventDefault(); void submitSelectedMode(); return }
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') { event.preventDefault(); void submitSelectedMode(); return }
+  if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') { event.preventDefault(); void submitSelectedMode(); return }
   if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === 'f') { event.preventDefault(); auxiliaryPanel.value?.openHistorySearch(); return }
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') { event.preventDefault(); document.querySelector<HTMLInputElement>('#string-search')?.focus(); return }
   if (event.ctrlKey && ['1', '2', '4', '5'].includes(event.key)) { event.preventDefault(); e.panel = ({ '1': 'suggestions', '2': 'history', '4': 'terms', '5': 'comments' } as const)[event.key as '1' | '2' | '4' | '5']; return }
   if (event.altKey && ['ArrowUp', 'ArrowDown'].includes(event.key)) { event.preventDefault(); e.move(event.key === 'ArrowUp' ? -1 : 1) }
 }
 function editorKeydown(event: KeyboardEvent) {
+  if (event.isComposing || compositionStart || event.keyCode === 229) return
   if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'].includes(event.key) ||
     ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a')) typingGroupOpen = false
-  if (!event.isComposing && event.key === 'Tab' && !event.shiftKey && e.dirty) { event.preventDefault(); void submitSelectedMode() }
+  if (event.key === 'Tab' && !event.shiftKey && e.dirty) { event.preventDefault(); void submitSelectedMode() }
 }
 function filterEditorCopy(event: ClipboardEvent) {
   if (!event.clipboardData) return
@@ -709,8 +743,9 @@ function filterEditorCopy(event: ClipboardEvent) {
   event.clipboardData.clearData()
   event.clipboardData.setData('text/plain', clipboardText)
 }
+const nativeFieldSizing = import.meta.client && CSS.supports('field-sizing', 'content')
 function fitTranslation() {
-  if (!active || !textPanes.translation.expanded || CSS.supports('field-sizing', 'content')) return
+  if (!active || !textPanes.translation.expanded || nativeFieldSizing) return
   const field = translationInput.value
   if (!field) return
   const restoreScroll = captureTranslationScroll(field)
@@ -719,9 +754,12 @@ function fitTranslation() {
   restoreScroll()
 }
 let fitFrame = 0
-function scheduleFit() { cancelAnimationFrame(fitFrame); fitFrame = requestAnimationFrame(fitTranslation) }
-watch([translationText, () => e.selected?.id, () => textPanes.translation.expanded], () => nextTick(scheduleFit))
-watch(() => [e.text, e.selected?.id], () => nextTick(syncTranslationHighlightScroll))
+function scheduleFit() {
+  if (nativeFieldSizing) return
+  cancelAnimationFrame(fitFrame)
+  fitFrame = requestAnimationFrame(fitTranslation)
+}
+if (!nativeFieldSizing) watch([translationText, () => e.selected?.id, () => textPanes.translation.expanded], scheduleFit, { flush: 'post' })
 watch(() => e.selected?.id, () => {
   savedScroll.clear()
   nextTick(() => {
@@ -765,7 +803,8 @@ function resize(event: PointerEvent, side: 'left' | 'right') {
   event.preventDefault()
 }
 function separatorLimits(side: 'left' | 'right') {
-  const width = workspace.value?.getBoundingClientRect().width || workspaceWidth.value || 1600
+  // The resize observer already supplies the same width used to lay out the panes.
+  const width = workspaceWidth.value || 1600
   const current = layoutWidths.value
   if (side === 'left' && narrow.value) return { min: 28, max: 100 - 280 / width * 100, value: current.narrowLeft }
   if (side === 'left') return { min: 28, max: 100 - current.right - 250 / width * 100, value: current.left }
@@ -825,13 +864,15 @@ onMounted(() => {
   window.addEventListener('sckit:translation-settings-updated', onTranslationSettingsUpdated)
   document.addEventListener('pointerdown', dismissTermTranslationPicker, true)
   void loadTranslationBehavior()
-  let previousWidth = 0
-  editorObserver = new ResizeObserver(entries => {
-    const width = entries[0]?.contentRect.width || 0
-    if (width === previousWidth) return
-    previousWidth = width; scheduleFit()
-  })
-  if (editorPanel.value) editorObserver.observe(editorPanel.value)
+  if (!nativeFieldSizing && editorPanel.value) {
+    let previousWidth = 0
+    editorObserver = new ResizeObserver(entries => {
+      const width = entries[0]?.contentRect.width || 0
+      if (width === previousWidth) return
+      previousWidth = width; scheduleFit()
+    })
+    editorObserver.observe(editorPanel.value)
+  }
   layoutObserver = new ResizeObserver(updateCompactLayout)
   if (workspace.value) layoutObserver.observe(workspace.value)
   try {
@@ -852,6 +893,10 @@ onBeforeUnmount(() => { if (batchPrefillBusy.value) stopBatchPrefill(); stopResi
       <div class="header-actions"><div v-if="e.connected && !['connected', 'idle'].includes(e.presence.state.status)" class="presence-status" :class="e.presence.state.status" role="status"><LoadingIndicator v-if="['connecting', 'reconnecting'].includes(e.presence.state.status)" :size="12" label="正在同步占用" /><span v-else class="online-dot" :class="{ offline: e.presence.state.status !== 'connected' }"></span><span :title="e.presence.state.message || e.presence.state.editors.map(user => `${user.username} · 词条 ${user.editing}`).join('\n')">{{ e.presence.state.status === 'connected' ? `${e.presence.onlineCount} 人正在编辑` : e.presence.state.message || '正在同步占用…' }}</span><button v-if="e.presence.state.status === 'unavailable'" class="text-button" :disabled="e.presenceLoginBusy" @click="e.loginPresence()">{{ e.presenceLoginBusy ? '登录中…' : '网页登录' }}</button></div><button class="connection-button" :class="{ live: e.connected }" @click="showConnection = true"><span class="online-dot" :class="{ offline: !e.connected }"></span>{{ e.connected ? (e.sessionInfo.authenticated ? '已连接' : '登录已过期') : '连接 ParaTranz' }}</button><div class="menu-anchor"><button class="icon-button" aria-label="工作台设置" @click="showMenu = !showMenu"><MoreHorizontal :size="19" /></button><Transition name="menu"><div v-if="showMenu" class="dropdown-menu"><button @click="toggleTheme"><Settings2 :size="15" />{{ theme === 'light' ? '切换到深色模式' : '切换到浅色模式' }}</button><button @click="showShortcuts = true; showMenu = false"><Keyboard :size="15" />快捷键</button><button :disabled="e.exportBusy" @click="e.exportPage(); showMenu = false"><Download :size="15" />导出当前页 / 选中词条</button><button v-if="e.connected" @click="disconnect"><Link :size="15" />断开连接</button></div></Transition></div></div>
     </header>
     <Transition name="banner"><div v-if="e.error" class="error-banner" role="alert"><TriangleAlert :size="16" /><span>{{ e.error }}</span><button v-if="e.connected" @click="e.reloadSelected()">重新载入词条</button><button class="icon-button" aria-label="关闭错误提示" @click="e.error = ''"><X :size="15" /></button></div></Transition>
+    <div v-if="e.draftRecovery" class="error-banner" role="status">
+      <TriangleAlert :size="16" /><span>{{ e.draftRecovery }}</span>
+      <button class="icon-button" aria-label="关闭草稿恢复提示" @click="e.draftRecovery = ''"><X :size="15" /></button>
+    </div>
     <div class="workspace-shell" @copy="filterEditorCopy">
     <main ref="workspace" class="workspace" :style="{ '--list-width': `${narrow ? layoutWidths.narrowLeft : layoutWidths.left}%`, '--aux-share': `${layoutWidths.right / (100 - layoutWidths.left) * 100}%` }">
       <section class="list-panel" aria-label="字符串列表">
@@ -862,16 +907,21 @@ onBeforeUnmount(() => { if (batchPrefillBusy.value) stopBatchPrefill(); stopResi
         <div ref="stringList" class="string-list" :class="`translation-layout-${translationLayout}`" role="listbox" aria-label="待翻译字符串" :aria-busy="e.listBusy">
           <LoadingRegion :busy="e.listBusy || e.initializing" :initial="!e.items.length" :label="e.listProgress || '正在加载词条…'">
           <div v-if="!e.visibleItems.length" class="empty-state"><Search :size="32" /><h3>没有符合条件的词条</h3><button class="button" @click="e.clearFilters()">清除筛选</button></div>
-          <template v-else><div v-for="(item, index) in e.visibleItems" :key="item.id" class="string-row" :class="{ selected: e.selected?.id === item.id }" role="option" :aria-selected="e.selected?.id === item.id" @click="e.select(item)"><div class="row-status"><CheckCheck v-if="item.stage === 5 || item.stage === 3" :size="15" /><Check v-else-if="item.stage === 1" :size="15" /><TriangleAlert v-else-if="item.stage === 2" :size="14" /><Circle v-else :size="11" :fill="item.stage === 0 ? 'currentColor' : 'none'" /><span>{{ (e.page - 1) * e.pageSize + index + 1 }}</span></div><button type="button" class="row-content" :title="item.key" :aria-label="`打开词条 ${item.key}`" :disabled="e.listBusy || e.initializing || e.reloadBusy"><span v-if="e.showSourceFile" class="row-file" :title="e.stringFileName(item)">{{ e.stringFileName(item) }}</span><span class="row-source"><ProtectedText :text="listTextPreviews[index]?.source ?? item.original" :terms="e.selected?.id === item.id ? e.terms : []" :unresolved-terms="e.selected?.id === item.id ? communityUnresolvedTerms : []" :search-query="originalSearchQuery" /></span><span class="row-translation"><SearchHighlightedText :text="listTextPreviews[index]?.translation ?? item.translation" :query="translationSearchQuery" /></span><OccupancyBadge :users="e.presence.byString.get(item.id) || []" :user-id="e.presence.state.userId" compact icon-only /></button><input type="checkbox" :checked="e.selectedIds.includes(item.id)" :aria-label="`选择词条 ${item.key}`" @click.stop @change="toggleSelected(item.id)" /></div></template>
+          <template v-else>
+            <EditorStringRow v-for="(item, index) in e.visibleItems" :key="item.id" :editor="e" :item="item"
+              :number="(e.page - 1) * e.pageSize + index + 1" :checked="checkedIds.has(item.id)"
+              :original-query="originalSearchQuery" :translation-query="translationSearchQuery"
+              :unresolved-terms="communityUnresolvedTerms" @toggle="toggleSelected" />
+          </template>
           </LoadingRegion>
         </div>
         <footer class="list-footer"><span>{{ e.connected ? e.rowCount : e.visibleItems.length }} 条<span v-if="e.selectedIds.length"> · 已选 {{ e.selectedIds.length }}</span></span><div class="pagination"><button class="icon-button small" aria-label="第一页" :disabled="e.page === 1 || e.listBusy" @click="e.paginate(1)"><ChevronsLeft :size="15" /></button><button class="icon-button small" aria-label="上一页" :disabled="e.page === 1 || e.listBusy" @click="e.paginate(e.page - 1)"><ChevronLeft :size="15" /></button><span>{{ e.page }} / {{ e.pageCount }}</span><button class="icon-button small" aria-label="下一页" :disabled="e.page === e.pageCount || e.listBusy" @click="e.paginate(e.page + 1)"><ChevronRight :size="15" /></button><button class="icon-button small" aria-label="最后一页" :disabled="e.page === e.pageCount || e.listBusy" @click="e.paginate(e.pageCount)"><ChevronsRight :size="15" /></button></div><AppSelect :model-value="e.pageSize" :options="pageSizeOptions" label="每页词条数量" @update:model-value="e.changePageSize" /></footer>
       </section>
       <div class="resize-handle" role="separator" tabindex="0" aria-label="调整字符串列表宽度" aria-orientation="vertical" :aria-valuemin="Math.round(separatorLimits('left').min)" :aria-valuemax="Math.round(separatorLimits('left').max)" :aria-valuenow="Math.round(separatorLimits('left').value)" @pointerdown="resize($event, 'left')" @keydown="separatorKeydown($event, 'left')"></div>
       <div class="editing-columns">
-      <div ref="editingContent" class="editing-content">
+      <div ref="editingContent" class="editing-content" @scroll.self="rememberPaneOffset">
       <section ref="editorPanel" class="editor-panel" aria-label="译文编辑器" :aria-busy="e.reloadBusy">
-        <template v-if="e.selected"><div class="editor-scroll"><div class="source-area"><div class="source-heading"><div class="source-heading-title"><span>待翻译的字符串</span><span class="current-occupancy" :title="e.presence.occupied ? '其他用户正在编辑此词条，你仍可编辑和提交。' : undefined"><OccupancyBadge :users="e.presence.current" :user-id="e.presence.state.userId" /></span></div>
+        <template v-if="e.selected"><div ref="editorScroller" class="editor-scroll" @scroll.self="rememberPaneOffset"><div class="source-area"><div class="source-heading"><div class="source-heading-title"><span>待翻译的字符串</span><span class="current-occupancy" :title="e.presence.occupied ? '其他用户正在编辑此词条，你仍可编辑和提交。' : undefined"><OccupancyBadge :users="e.presence.current" :user-id="e.presence.state.userId" /></span></div>
             <span class="source-metadata"><span v-if="e.termsBusy" class="source-term-status"><LoadingIndicator :size="12" label="正在获取术语" />正在获取术语…</span><button v-else-if="e.termsError" class="source-term-status term-error" :title="e.termsError" @click="e.loadTerms(true)">术语获取失败 · 重试</button><button v-else-if="e.terms.length" class="source-term-status" @click="e.panel = 'terms'">{{ e.terms.length }} 条术语</button><span class="stage-badge" :class="`stage-${e.selected.stage}`">{{ stageLabels[e.selected.stage] }}</span></span></div><div id="workspace-source" ref="sourceContent" class="source-content" :class="{ 'internal-scroll': !textPanes.source.expanded }" :style="{ height: textPanes.source.expanded ? undefined : `${textPanes.source.height}px` }" @contextmenu="openSelectedTextMenu"><ProtectedText :text="e.selected.original" :breaks="showBreaks" :terms="e.terms" :unresolved-terms="communityUnresolvedTerms" :search-query="originalSearchQuery" interactive :disabled="e.locked || e.listBusy || e.initializing || e.reloadBusy" @insert="insert" @term="insertTerm" /></div>
           </div>
           <EditorHeightHandle :target="sourceContent" label="原文" :height="textPanes.source.expanded ? null : textPanes.source.height" @resize="setPaneHeight('source', $event)" @expand="expandPane('source')" />
@@ -884,7 +934,7 @@ onBeforeUnmount(() => { if (batchPrefillBusy.value) stopBatchPrefill(); stopResi
             </button>
             <span class="toolbelt-spacer"></span>
             <span class="character-count">{{ translationText.length }} 字符</span></div>
-          <div class="translation-area"><div class="translation-editor" :class="{ 'internal-scroll': !textPanes.translation.expanded }" :style="{ '--translation-pane-height': `${textPanes.translation.height}px` }"><div class="translation-highlights" aria-hidden="true"><div :style="{ transform: `translate(${-translationHighlightOffset.left}px, ${-translationHighlightOffset.top}px)` }"><template v-for="(piece, index) in translationHighlights" :key="index"><template v-for="(part, partIndex) in piece.searchParts" :key="partIndex"><mark v-if="piece.terms?.length" class="translated-term-highlight" :class="{ 'search-match': part.hit }">{{ part.text }}</mark><mark v-else-if="part.hit" class="search-match">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template></template></div></div><textarea id="workspace-translation" ref="translationInput" :value="translationText" aria-label="译文" @select="syncDictionarySelection" @keyup="syncDictionarySelection" @mouseup="syncDictionarySelection" @contextmenu="openSelectedTextMenu" placeholder="在此输入翻译" spellcheck="false" :disabled="e.locked || e.listBusy || e.initializing || e.reloadBusy" @beforeinput="beforeTranslationInput" @input="translationChanged" @compositionstart="beginTranslationComposition" @compositionend="endTranslationComposition" @pointerdown="typingGroupOpen = false" @blur="typingGroupOpen = false" @scroll="syncTranslationHighlightScroll" @keydown="editorKeydown"></textarea></div>
+          <div class="translation-area"><div class="translation-editor" :class="{ 'internal-scroll': !textPanes.translation.expanded }" :style="{ '--translation-pane-height': `${textPanes.translation.height}px` }"><div class="translation-highlights" aria-hidden="true"><div ref="translationHighlightLayer"><template v-for="(piece, index) in translationHighlights" :key="index"><template v-for="(part, partIndex) in piece.searchParts" :key="partIndex"><mark v-if="piece.terms?.length" class="translated-term-highlight" :class="{ 'search-match': part.hit }">{{ part.text }}</mark><mark v-else-if="part.hit" class="search-match">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template></template></div></div><textarea id="workspace-translation" ref="translationInput" :value="translationText" aria-label="译文" @select="syncDictionarySelection" @keyup="syncDictionarySelection" @mouseup="syncDictionarySelection" @contextmenu="openSelectedTextMenu" placeholder="在此输入翻译" spellcheck="false" :disabled="e.locked || e.listBusy || e.initializing || e.reloadBusy" @beforeinput="beforeTranslationInput" @input="translationChanged" @compositionstart="beginTranslationComposition" @compositionend="endTranslationComposition" @pointerdown="typingGroupOpen = false" @blur="typingGroupOpen = false" @scroll="syncTranslationHighlightScroll" @keydown="editorKeydown"></textarea></div>
             <EditorHeightHandle :target="translationInput" label="译文" :height="textPanes.translation.expanded ? null : textPanes.translation.height" @resize="setPaneHeight('translation', $event)" @expand="expandPane('translation')" />
             <div v-if="e.locked" class="locked-notice">此词条{{ stageLabels[e.selected.stage] }}，编辑已禁用。</div><div v-if="availableTokens.length" class="token-tray"><span>标记</span><button v-for="token in availableTokens" :key="token" :title="`插入 ${token}`" :disabled="e.locked || e.listBusy || e.initializing || e.reloadBusy" @click="insert(token)">{{ token }}</button></div><div class="save-row"><div class="save-controls"><AppSelect :model-value="e.editStage" :options="saveStageOptions" label="保存为词条状态" :disabled="e.locked || e.listBusy || e.initializing || e.reloadBusy" @update:model-value="changeSaveStage" /><SaveButton v-model:mode="saveMode" :editor="e" @save="submitSelectedMode" @save-disputed="submitDisputedMode" /></div></div></div>
           <div class="editor-hint"><span class="draft-status"><LoadingIndicator v-if="e.draftStatus.startsWith('正在')" :size="12" label="正在保存草稿" /><span v-else-if="e.dirty" class="draft-dot"></span>{{ e.draftStatus || (e.notice ? e.notice : 'Tab 提交并下一条') }}</span></div>
@@ -902,7 +952,7 @@ onBeforeUnmount(() => { if (batchPrefillBusy.value) stopBatchPrefill(); stopResi
     </div>
     <StringFilterDialog v-if="showAdvancedFilters" :editor="e" :initial-sort="e.sort" @close="showAdvancedFilters = false" @apply="(filters, nextSort) => { e.applyAdvancedFilters(filters, nextSort); showAdvancedFilters = false }" />
     <Teleport to=".app-shell"><Transition name="fade"><div v-if="termTranslationOptions.length" ref="termTranslationPopup" class="term-translation-popup" role="menu" aria-label="选择要填入的译名" :style="termTranslationPopupStyle" @pointerdown.stop @click.stop><button v-for="option in termTranslationOptions" :key="option.translation" class="term-fill-pill" role="menuitem" @click="chooseTermTranslation(option)">{{ option.translation }}</button></div></Transition></Teleport>
-    <Transition name="dialog"><div v-if="showBatchPrefill" class="modal-backdrop" @click.self="closeBatchPrefill"><section class="info-dialog batch-prefill-dialog" role="dialog" aria-modal="true" aria-labelledby="batch-prefill-title" :aria-busy="batchPrefillBusy"><button class="icon-button modal-close" aria-label="关闭批量预填充窗口" :disabled="batchPrefillBusy" @click="closeBatchPrefill"><X :size="18" /></button><Languages :size="28" class="dialog-icon" /><h2 id="batch-prefill-title">全文翻译并预填充</h2><p class="dialog-description">翻译当前{{ e.aggregateMode ? '项目全部文件' : '文件' }}中的原文。读取时已有译文、本机草稿和未保存编辑的条目会跳过；提交到 ParaTranz 时若远端随后发生修改，仍会覆盖。</p><fieldset class="batch-prefill-options" :disabled="batchPrefillBusy"><legend>选择翻译范围</legend><label><input v-model="batchPrefillScope" type="radio" name="batch-prefill-scope" value="selected" /><span><strong>已选中的文本</strong><small>{{ e.selectedIds.length }} 条，仅限当前列表页的勾选项。</small></span></label><label><input v-model="batchPrefillScope" type="radio" name="batch-prefill-scope" value="untranslated" /><span><strong>{{ scopeLabel }}所有未翻译文本</strong><small>读取{{ e.aggregateMode ? '当前项目全部文件' : '整个当前文件' }}的未翻译条目（约 {{ e.untranslated }} 条），不受当前页和搜索结果限制。</small></span></label></fieldset><fieldset class="batch-prefill-options" :disabled="batchPrefillBusy"><legend>选择保存位置</legend><label><input v-model="batchPrefillDestination" type="radio" name="batch-prefill-destination" value="local" /><span><strong>只保存在本机</strong><small>保存为本机草稿，ParaTranz 词条状态保持不变。</small></span></label><label><input v-model="batchPrefillDestination" type="radio" name="batch-prefill-destination" value="paratranz" /><span><strong>保存到 ParaTranz</strong><small>提交译文并将词条状态设为“未翻译”。</small></span></label></fieldset><fieldset class="batch-prefill-options" :disabled="batchPrefillBusy"><legend>执行设置</legend><label class="batch-prefill-concurrency" for="batch-prefill-concurrency"><span><strong>并发数量</strong><small id="batch-prefill-concurrency-description">同时翻译的条目数，默认 1。按翻译服务允许的并发数量设置。</small></span><input id="batch-prefill-concurrency" v-model.number="batchPrefillConcurrency" class="form-input" type="number" min="1" :max="MAX_PREFILL_CONCURRENCY" step="1" aria-describedby="batch-prefill-concurrency-description" @change="batchPrefillConcurrency = normalizePrefillConcurrency(batchPrefillConcurrency)" /></label></fieldset><div v-if="batchPrefillBusy" class="batch-prefill-progress" role="status"><div><LoadingIndicator :size="15" label="正在翻译" />正在翻译并保存 {{ batchPrefillProgress }} / {{ batchPrefillTotal }} 条</div><div class="progress-track"><span :style="{ width: `${batchPrefillTotal ? batchPrefillProgress / batchPrefillTotal * 100 : 0}%` }"></span></div></div><p v-if="batchPrefillError" class="batch-prefill-result" role="status">{{ batchPrefillError }}</p><div v-if="batchReport.length" class="batch-prefill-actions"><button class="button compact" :disabled="batchPrefillBusy" @click="exportBatchReport">导出处理报告</button><button v-if="batchFailedItems.length" class="button compact" :disabled="batchPrefillBusy" @click="retryBatchFailures">重试失败项</button></div><div class="batch-prefill-actions"><button class="button" :disabled="batchPrefillBusy" @click="closeBatchPrefill">关闭</button><button v-if="batchPrefillBusy" class="button primary" @click="stopBatchPrefill()"><X :size="14" />停止</button><button v-else class="button primary" :disabled="!auxiliaryPanel?.canPrefillTranslation || (batchPrefillScope === 'selected' && !e.selectedIds.length) || !e.connected || !e.sessionInfo.authenticated" @click="startBatchPrefill"><Languages :size="14" />开始翻译并预填充</button></div></section></div></Transition>
+    <Transition name="dialog"><div v-if="showBatchPrefill" class="modal-backdrop" @click.self="closeBatchPrefill"><section class="info-dialog batch-prefill-dialog" role="dialog" aria-modal="true" aria-labelledby="batch-prefill-title" :aria-busy="batchPrefillBusy"><button class="icon-button modal-close" aria-label="关闭批量预填充窗口" :disabled="batchPrefillBusy" @click="closeBatchPrefill"><X :size="18" /></button><Languages :size="28" class="dialog-icon" /><h2 id="batch-prefill-title">全文翻译并预填充</h2><p class="dialog-description">翻译当前{{ e.aggregateMode ? '项目全部文件' : '文件' }}中的原文。读取时已有译文、本机草稿和未保存编辑的条目会跳过；提交到 ParaTranz 时若远端随后发生修改，仍会覆盖。</p><fieldset class="batch-prefill-options" :disabled="batchPrefillBusy"><legend>选择翻译范围</legend><label><input v-model="batchPrefillScope" type="radio" name="batch-prefill-scope" value="selected" /><span><strong>已选中的文本</strong><small>{{ e.selectedIds.length }} 条，仅限当前列表页的勾选项。</small></span></label><label><input v-model="batchPrefillScope" type="radio" name="batch-prefill-scope" value="untranslated" /><span><strong>{{ scopeLabel }}所有未翻译文本</strong><small>读取{{ e.aggregateMode ? '当前项目全部文件' : '整个当前文件' }}的未翻译条目（约 {{ e.untranslated }} 条），不受当前页和搜索结果限制。</small></span></label></fieldset><fieldset class="batch-prefill-options" :disabled="batchPrefillBusy"><legend>选择保存位置</legend><label><input v-model="batchPrefillDestination" type="radio" name="batch-prefill-destination" value="local" /><span><strong>只保存在本机</strong><small>保存为本机草稿，ParaTranz 词条状态保持不变。</small></span></label><label><input v-model="batchPrefillDestination" type="radio" name="batch-prefill-destination" value="paratranz" /><span><strong>保存到 ParaTranz</strong><small>提交译文并将词条状态设为“未翻译”。</small></span></label></fieldset><fieldset class="batch-prefill-options" :disabled="batchPrefillBusy"><legend>执行设置</legend><label class="batch-prefill-concurrency" for="batch-prefill-concurrency"><span><strong>并发数量</strong><small id="batch-prefill-concurrency-description">同时翻译的条目数，默认 1。按翻译服务允许的并发数量设置。</small></span><input id="batch-prefill-concurrency" v-model.number="batchPrefillConcurrency" class="form-input" type="number" min="1" :max="MAX_PREFILL_CONCURRENCY" step="1" aria-describedby="batch-prefill-concurrency-description" @change="batchPrefillConcurrency = normalizePrefillConcurrency(batchPrefillConcurrency)" /></label></fieldset><div v-if="batchPrefillBusy" class="batch-prefill-progress" role="status"><div><LoadingIndicator :size="15" label="正在翻译" />正在翻译并保存 {{ batchPrefillProgress }} / {{ batchPrefillTotal }} 条</div><div class="progress-track"><span :style="{ width: `${batchPrefillTotal ? batchPrefillProgress / batchPrefillTotal * 100 : 0}%` }"></span></div></div><p v-if="batchPrefillError" class="batch-prefill-result" role="status">{{ batchPrefillError }}</p><div v-if="batchReport.length" class="batch-prefill-actions"><button class="button compact" :disabled="batchPrefillBusy" @click="exportBatchReport">导出处理报告</button><button v-if="batchFailedItems.length" class="button compact" :disabled="batchPrefillBusy" @click="retryBatchFailures">重试失败项</button></div><div class="batch-prefill-actions"><button class="button" :disabled="batchPrefillBusy" @click="closeBatchPrefill">关闭</button><button v-if="batchPrefillBusy" class="button primary" @click="stopBatchPrefill()"><X :size="14" />停止</button><button v-else class="button primary" :disabled="!auxiliaryPanel?.canPrefillTranslation || (batchPrefillScope === 'selected' && !e.selectedIds.length) || !e.connected || !e.sessionInfo.authenticated" @click="startBatchPrefill()"><Languages :size="14" />开始翻译并预填充</button></div></section></div></Transition>
     <Transition name="dialog"><div v-if="showShortcuts || showOverview" class="modal-backdrop" @click.self="showShortcuts = false; showOverview = false"><section class="info-dialog" role="dialog" aria-modal="true" :aria-label="showShortcuts ? '快捷键' : '文件概览'"><button class="icon-button modal-close" aria-label="关闭窗口" @click="showShortcuts = false; showOverview = false"><X :size="18" /></button><template v-if="showShortcuts"><Keyboard :size="28" class="dialog-icon" /><h2>快捷键</h2><div v-for="[key, label] in shortcuts" :key="key" class="shortcut-row"><span>{{ label }}</span><kbd>{{ key }}</kbd></div></template><template v-else><BarChart3 :size="28" class="dialog-icon" /><h2>文件概览</h2><p class="dialog-description">{{ e.file.name }}<span v-if="!e.connected"> · 7 条样例</span></p><div class="progress-heading"><strong>{{ progress }}<small>%</small></strong><span>{{ e.file.translated }} / {{ e.file.total }} 已翻译</span></div><div class="progress-track"><span :style="{ width: `${progress}%` }"></span></div><div class="overview-stats"><div><span>未翻译</span><strong>{{ e.untranslated }}</strong></div><div><span>有疑问</span><strong>{{ e.file.disputed }}</strong></div><div><span>已检查</span><strong>{{ e.file.checked }}</strong></div><div><span>已审核</span><strong>{{ e.file.reviewed }}</strong></div></div></template></section></div></Transition>
     <Teleport to=".app-shell"><Transition name="menu"><div v-if="selectionContextMenu" class="selection-context-menu" role="menu" :style="selectionMenuStyle(selectionContextMenu)" @click.stop><button role="menuitem" @click="runSelectionContextAction()">{{ selectionContextMenu.word ? '查询剑桥中文释义' : selectionContextMenu.selected ? '翻译所选内容到简体中文' : '翻译当前句子到简体中文' }}</button><button v-if="!selectionContextMenu.word && (e.termsBusy || (preservedSelection?.replacements.length || 0) > 0)" role="menuitem" :disabled="e.termsBusy || !preservedSelection?.replacements.length" @click="runSelectionContextAction(true)">{{ e.termsBusy ? '保留译名翻译（术语加载中…）' : `保留译名翻译（${preservedSelection?.replacements.length} 处）` }}</button><p>{{ selectionContextMenu.text }}</p></div></Transition></Teleport>
   </div>
