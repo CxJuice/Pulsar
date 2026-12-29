@@ -11,7 +11,67 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from scripts import ci_artifacts, prepare_build_version, publish_cloudflare_updates, publish_release
+from scripts import ci_artifacts, prepare_build_version, publish_cloudflare_updates, publish_release, retry_macos
+
+
+class MacRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.run_info = {
+            'path': '.github/workflows/build.yml', 'event': 'workflow_dispatch',
+            'head_repository': {'full_name': 'owner/repo'}, 'head_branch': 'master',
+            'head_sha': 'abc', 'run_attempt': 1, 'conclusion': 'failure',
+        }
+        self.mac = {
+            'name': 'mac-universal', 'id': 22, 'conclusion': 'cancelled',
+            'runner_id': 0, 'runner_name': '', 'steps': [], 'labels': ['macos-15-intel'],
+        }
+        self.jobs = [self.mac, *({'name': name, 'conclusion': 'success'}
+                                for name in ('linux-x64', 'linux-arm64', 'win-x64'))]
+        self.annotations = [{'annotation_level': 'failure', 'message':
+                             'The job was not acquired by Runner of type hosted even after multiple attempts'}]
+        responses = {
+            'repos/owner/repo/actions/runs/11': self.run_info,
+            'repos/owner/repo/actions/runs/11/jobs': {'jobs': self.jobs},
+            'repos/owner/repo/check-runs/22/annotations': self.annotations,
+            'repos/owner/repo/git/ref/heads/master': {'object': {'sha': 'abc'}},
+        }
+        self.head = responses['repos/owner/repo/git/ref/heads/master']['object']
+        self.enterContext(patch.object(retry_macos, 'read_api', side_effect=responses.__getitem__))
+        self.post = self.enterContext(patch.object(subprocess, 'run'))
+
+    def recover(self):
+        return retry_macos.recover('owner/repo', 11, 'master', 'abc')
+
+    def test_only_retry_original_mac_job_on_hosted_capacity_error(self):
+        for event in ('push', 'workflow_dispatch'):
+            self.run_info['event'] = event
+            self.assertTrue(self.recover())
+            self.post.assert_called_once_with(
+                ['gh', 'api', '--method', 'POST', 'repos/owner/repo/actions/jobs/22/rerun'], check=True)
+            self.post.reset_mock()
+
+    def test_no_second_retry_or_retry_of_an_untrusted_or_obsolete_run(self):
+        for change in ({'event': 'pull_request'}, {'head_repository': {'full_name': 'fork/repo'}},
+                       {'path': '.github/workflows/other.yml'}, {'head_branch': 'other'},
+                       {'head_sha': 'other'}, {'run_attempt': 2}, {'conclusion': 'cancelled'}):
+            with self.subTest(change=change), patch.dict(self.run_info, change):
+                self.assertFalse(self.recover())
+        self.head['sha'] = 'newer'
+        self.assertFalse(self.recover())
+        self.post.assert_not_called()
+
+    def test_real_build_failures_missing_platforms_and_manual_cancellation_do_not_retry(self):
+        for change in ({'steps': [{'conclusion': 'failure'}]}, {'runner_id': 123},
+                       {'runner_name': 'host'}, {'labels': ['macos-15']}, {'conclusion': 'success'}):
+            with self.subTest(change=change), patch.dict(self.mac, change):
+                self.assertFalse(self.recover())
+        with patch.dict(self.jobs[-1], conclusion='failure'):
+            self.assertFalse(self.recover())
+        with patch.dict(self.annotations[0], message='The operation was canceled.'):
+            self.assertFalse(self.recover())
+        self.jobs.pop()
+        self.assertFalse(self.recover())
+        self.post.assert_not_called()
 
 
 class ReleasePipelineTests(unittest.TestCase):
