@@ -105,6 +105,16 @@ def require_manual_dispatch() -> None:
         raise RuntimeError('Releases require a manually dispatched workflow')
 
 
+def check_release_branch(repository: str, commit: str) -> None:
+    """Do not stage or publish an obsolete branch build. Explicit version tags stay pinned."""
+    ref = os.environ['GITHUB_REF']
+    if ref.startswith('refs/heads/'):
+        branch = ref.removeprefix('refs/heads/')
+        head = gh('api', f'repos/{repository}/git/ref/heads/{quote(branch, safe="")}', '--jq', '.object.sha')
+        if head != commit:
+            raise RuntimeError(f'{branch} moved from {commit} to {head}. Dispatch a new release from the current branch tip.')
+
+
 def release_tag(version: str) -> str:
     require_manual_dispatch()
     ref = os.environ['GITHUB_REF']
@@ -154,6 +164,7 @@ def main() -> None:
     commit = os.environ['GITHUB_SHA']
     repository = os.environ['GH_REPO']
     changes = changelog_entry(base_version)
+    check_release_branch(repository, commit)
     assets = collect_assets(version, commit, app_version, base_version)
     hashes = {path.name: 'sha256:' + digest(path) for path in assets}
     prerelease = '-' in version.split('+', 1)[0]

@@ -44,7 +44,9 @@ def main(*, activate: bool = False) -> None:
         raise RuntimeError('SCKIT_UPDATE_URL must be the HTTPS origin https://pulsar.42kit.com')
 
     sys.path.insert(0, str(ROOT))
-    from scripts.publish_release import changelog_entry, collect_assets, release_information, release_tag, release_tag_for_manifest
+    from scripts.publish_release import (
+        changelog_entry, check_release_branch, collect_assets, release_information, release_tag, release_tag_for_manifest,
+    )
 
     manifests = sorted(ASSETS.glob('Pulsar-*-build.json'))
     if len(manifests) != len(PLATFORMS):
@@ -58,6 +60,8 @@ def main(*, activate: bool = False) -> None:
     app_version = first['version']
     commit = os.environ['GITHUB_SHA']
     changelog_entry(source_version)
+    if not activate:
+        check_release_branch(os.environ['GH_REPO'], commit)
     assets = collect_assets(release_version, commit, app_version, source_version)
     hashes = {path.name: digest(path) for path in assets}
 

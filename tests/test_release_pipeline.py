@@ -31,16 +31,18 @@ class MacRecoveryTests(unittest.TestCase):
                              'The job was not acquired by Runner of type hosted even after multiple attempts'}]
         responses = {
             'repos/owner/repo/actions/runs/11': self.run_info,
-            'repos/owner/repo/actions/runs/11/jobs': {'jobs': self.jobs},
+            'repos/owner/repo/actions/runs/11/attempts/1/jobs': {'jobs': self.jobs},
+            'repos/owner/repo/actions/runs/11/attempts/2/jobs': {'jobs': self.jobs},
             'repos/owner/repo/check-runs/22/annotations': self.annotations,
+            'repos/owner/repo/check-runs/23/annotations': self.annotations,
             'repos/owner/repo/git/ref/heads/master': {'object': {'sha': 'abc'}},
         }
         self.head = responses['repos/owner/repo/git/ref/heads/master']['object']
         self.enterContext(patch.object(retry_macos, 'read_api', side_effect=responses.__getitem__))
         self.post = self.enterContext(patch.object(subprocess, 'run'))
 
-    def recover(self):
-        return retry_macos.recover('owner/repo', 11, 'master', 'abc')
+    def recover(self, attempt=1):
+        return retry_macos.recover('owner/repo', 11, 'master', 'abc', attempt)
 
     def test_only_retry_original_mac_job_on_hosted_capacity_error(self):
         for event in ('push', 'workflow_dispatch'):
@@ -50,7 +52,19 @@ class MacRecoveryTests(unittest.TestCase):
                 ['gh', 'api', '--method', 'POST', 'repos/owner/repo/actions/jobs/22/rerun'], check=True)
             self.post.reset_mock()
 
-    def test_no_second_retry_or_retry_of_an_untrusted_or_obsolete_run(self):
+    def test_retry_arm_capacity_failure_once_and_stop_on_attempt_three(self):
+        self.run_info['run_attempt'] = 2
+        self.assertFalse(self.recover(2))  # Unexpected pool for this attempt.
+        self.mac.update(id=23, labels=['macos-15'])
+        self.assertFalse(self.recover(1))  # Delayed event for attempt 1.
+        self.assertTrue(self.recover(2))
+        self.run_info['run_attempt'] = 3
+        self.mac['labels'] = ['macos-15-intel']
+        self.assertFalse(self.recover(3))
+        self.post.assert_called_once_with(
+            ['gh', 'api', '--method', 'POST', 'repos/owner/repo/actions/jobs/23/rerun'], check=True)
+
+    def test_no_retry_of_an_untrusted_or_obsolete_run(self):
         for change in ({'event': 'pull_request'}, {'head_repository': {'full_name': 'fork/repo'}},
                        {'path': '.github/workflows/other.yml'}, {'head_branch': 'other'},
                        {'head_sha': 'other'}, {'run_attempt': 2}, {'conclusion': 'cancelled'}):
@@ -168,11 +182,27 @@ class ReleasePipelineTests(unittest.TestCase):
             (assets / f'{base}-build.json').write_text(json.dumps(data), encoding='utf-8')
         cli = self.enterContext(patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess(
             ['gh'], 1, '', 'release not found')))
+        self.branch_api = self.enterContext(patch.object(publish_release, 'gh', return_value='test-commit'))
         github = self.enterContext(patch.object(publish_release, 'release_information', return_value={
             'assets': [{'name': path.name, 'digest': 'sha256:' + publish_release.digest(path)} for path in assets.iterdir()],
         }))
         uploaded = self.enterContext(patch.object(publish_cloudflare_updates, 'upload'))
         return cli, github, uploaded
+
+    def test_branch_movement_stops_staging_and_publication_before_upload(self):
+        cli, _, uploaded = self.prepare_update_artifacts()
+        self.branch_api.return_value = 'newer-commit'
+        for publish in (publish_cloudflare_updates.main, publish_release.main):
+            with self.assertRaisesRegex(RuntimeError, 'master moved from test-commit to newer-commit'):
+                publish()
+        self.branch_api.assert_called_with('api', 'repos/owner/repo/git/ref/heads/master', '--jq', '.object.sha')
+        cli.assert_not_called()
+        uploaded.assert_not_called()
+
+    def test_explicit_release_tag_does_not_follow_a_moving_branch(self):
+        with patch.dict(os.environ, {'GITHUB_REF': 'refs/tags/v0.1.1'}), patch.object(publish_release, 'gh') as github:
+            publish_release.check_release_branch('owner/repo', 'test-commit')
+        github.assert_not_called()
 
     def test_unexpected_update_port_is_rejected_before_release_checks(self):
         cli, _, uploaded = self.prepare_update_artifacts()
